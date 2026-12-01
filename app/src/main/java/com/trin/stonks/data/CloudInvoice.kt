@@ -1,4 +1,5 @@
 package com.trin.stonks.data
+
 data class CloudInvoice(
     val invoiceNumber: String = "",
     val timestamp: Long = 0L,
@@ -11,7 +12,8 @@ data class CloudInvoice(
     val discount: Double = 0.0,
     val taxPercent: Double = 0.0,
     val totalDue: Double = 0.0,
-    val items: List<CloudInvoiceItem> = emptyList()
+    val items: List<CloudInvoiceItem> = emptyList(),
+    val status: String = "UNPAID"
 )
 
 data class CloudInvoiceItem(

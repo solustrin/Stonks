@@ -4,13 +4,14 @@ import android.content.Context
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreSettings
+import com.google.firebase.firestore.PersistentCacheSettings
 import com.trin.stonks.data.FirebaseConfig
 
 object FirebaseInitializer {
     private const val APP_NAME = "userApp"
 
     fun initializeFirebase(context: Context, config: FirebaseConfig): FirebaseFirestore {
-        // If the app is already initialized, just return the existing instance
         val existingApp = try {
             FirebaseApp.getInstance(APP_NAME)
         } catch (e: Exception) {
@@ -18,10 +19,16 @@ object FirebaseInitializer {
         }
 
         if (existingApp != null) {
-            return FirebaseFirestore.getInstance(existingApp)
+            val opts = existingApp.options
+            val sameConfig = opts.projectId == config.projectId &&
+                opts.applicationId == config.appId &&
+                opts.apiKey == config.apiKey
+            if (sameConfig) {
+                return FirebaseFirestore.getInstance(existingApp)
+            }
+            existingApp.delete()
         }
 
-        // Only initialize if it doesn't exist
         val options = FirebaseOptions.Builder()
             .setProjectId(config.projectId)
             .setApplicationId(config.appId)
@@ -31,7 +38,20 @@ object FirebaseInitializer {
             .build()
 
         val app = FirebaseApp.initializeApp(context, options, APP_NAME)
-        return FirebaseFirestore.getInstance(app)
+        val firestore = FirebaseFirestore.getInstance(app)
+        try {
+            val settings = FirebaseFirestoreSettings.Builder()
+                .setLocalCacheSettings(
+                    PersistentCacheSettings.newBuilder()
+                        .setSizeBytes(104857600L)
+                        .build()
+                )
+                .build()
+            firestore.firestoreSettings = settings
+        } catch (e: IllegalStateException) {
+            // Firestore already started; keep existing settings.
+        }
+        return firestore
     }
 
     fun getFirestore(): FirebaseFirestore {

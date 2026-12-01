@@ -1,6 +1,7 @@
 package com.trin.stonks.data
 
 import androidx.lifecycle.*
+import com.trin.stonks.utils.CalculationUtils
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -60,9 +61,14 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     fun addTransactions(
-        type: String, createdBy: String, paymentType: String,
-        items: List<Triple<String, Int, Double>>, receiptBytes: ByteArray?,
-        note: String, affectsStock: Boolean,
+        type: String,
+        createdBy: String,
+        paymentType: String,
+        items: List<Triple<String, Int, Double>>,
+        receiptBytes: ByteArray?,
+        note: String,
+        affectsStock: Boolean,
+        customTimestamp: Long? = null,
         onComplete: (Boolean, String?) -> Unit
     ) {
         viewModelScope.launch {
@@ -71,8 +77,19 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
                     repository.uploadReceipt(receiptBytes)
                 } else null
 
-                items.forEach { (name, _, price) ->
-                    repository.upsertInventoryItem(name, price)
+                val batchId = if (items.size > 1) UUID.randomUUID().toString() else ""
+                val timestamp = customTimestamp ?: System.currentTimeMillis()
+
+                // Only upsert inventory items when stock tracking is enabled for this transaction,
+                // preventing one-off expenses like "Rent" from cluttering stock items or overwriting selling prices.
+                val resolvedItemIds = mutableMapOf<String, String>()
+                if (affectsStock) {
+                    val isSale = type == "SALE"
+                    items.forEach { (name, _, price) ->
+                        val existingId = findInventoryItemId(name)
+                        val itemId = existingId ?: repository.upsertInventoryItem(name, price, updatePrice = isSale)
+                        resolvedItemIds[name.lowercase(Locale.ROOT)] = itemId
+                    }
                 }
 
                 items.forEach { (name, qty, unitPrice) ->
@@ -85,18 +102,20 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
                             unitPrice = unitPrice,
                             createdBy = createdBy,
                             paymentType = paymentType,
+                            receiptUrl = receiptUrl,
+                            timestamp = timestamp,
+                            batchId = batchId,
                             note = note,
-                            affectsStock = affectsStock,
-                            receiptUrl = receiptUrl
+                            affectsStock = affectsStock
                         )
                     )
                 }
 
                 if (affectsStock) {
                     items.forEach { (name, qty, _) ->
-                        val itemId = repository.getInventoryItemIdByName(name)
+                        val itemId = resolvedItemIds[name.lowercase(Locale.ROOT)] ?: findInventoryItemId(name)
                         if (itemId != null) {
-                            val adjustment = if (type == "SALE") -qty else qty
+                            val adjustment = CalculationUtils.calculateStockDelta(type, qty)
                             repository.adjustStock(itemId, adjustment)
                         }
                     }
@@ -109,8 +128,19 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
         }
     }
 
+    private suspend fun findInventoryItemId(name: String): String? {
+        return repository.getInventoryItemIdByName(name)
+            ?: inventory.value.find { it.name.equals(name, ignoreCase = true) }?.id
+    }
+
     fun updateInventoryItem(id: String, name: String, price: Double, stock: Int) {
         repository.updateInventoryItem(id, name, price, stock)
+    }
+
+    fun adjustStock(id: String, delta: Int) {
+        if (delta != 0) {
+            repository.adjustStock(id, delta)
+        }
     }
 
     fun updateTransaction(
@@ -124,16 +154,53 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
         pt: String,
         bid: String,
         note: String,
-        receiptBytes: ByteArray?
+        affectsStock: Boolean,
+        receiptBytes: ByteArray?,
+        removeReceipt: Boolean = false
     ) {
         viewModelScope.launch {
             try {
+                val oldTx = allTransactions.value.find { it.id == id }
                 val receiptUrl = if (receiptBytes != null) {
                     repository.uploadReceipt(receiptBytes)
                 } else null
-                repository.update(id, type, name, amt, qty, up, cb, pt, bid, note, receiptUrl)
+                repository.update(
+                    id = id,
+                    type = type,
+                    name = name,
+                    amt = amt,
+                    qty = qty,
+                    up = up,
+                    cb = cb,
+                    pt = pt,
+                    bid = bid,
+                    note = note,
+                    affectsStock = affectsStock,
+                    receiptUrl = receiptUrl,
+                    removeReceipt = removeReceipt
+                )
+
+                if (oldTx != null) {
+                    val adjustments = CalculationUtils.calculateStockAdjustmentsForEdit(
+                        oldItemName = oldTx.itemName,
+                        oldType = oldTx.type,
+                        oldQty = oldTx.quantity,
+                        oldAffectsStock = oldTx.affectsStock,
+                        newItemName = name,
+                        newType = type,
+                        newQty = qty,
+                        newAffectsStock = affectsStock
+                    )
+                    adjustments.forEach { adj ->
+                        val existingId = findInventoryItemId(adj.itemName)
+                        val targetId = existingId ?: if (affectsStock && adj.itemName.equals(name, ignoreCase = true)) {
+                            repository.upsertInventoryItem(name, up, updatePrice = type == "SALE")
+                        } else null
+                        targetId?.let { repository.adjustStock(it, adj.delta) }
+                    }
+                }
             } catch (e: Exception) {
-                // handle error
+                android.util.Log.e("StonksError", "Failed to update transaction: ${e.message}")
             }
         }
     }
@@ -144,6 +211,16 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
                 repository.saveInvoiceToCloud(invoice)
             } catch (e: Exception) {
                 android.util.Log.e("StonksError", "Failed to save invoice: ${e.message}")
+            }
+        }
+    }
+
+    fun updateCloudInvoiceStatus(invoiceNumber: String, status: String) {
+        viewModelScope.launch {
+            try {
+                repository.updateCloudInvoiceStatus(invoiceNumber, status)
+            } catch (e: Exception) {
+                android.util.Log.e("StonksError", "Failed to update invoice status: ${e.message}")
             }
         }
     }
@@ -169,14 +246,24 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
         }
         val filtered = transactions.filter { it.timestamp >= (now - durationMillis) }
         val fmt = when (period) {
-            ChartPeriod.HOUR -> SimpleDateFormat("HH:mm", Locale.getDefault())
+            ChartPeriod.HOUR -> SimpleDateFormat("HH:00", Locale.getDefault())
             ChartPeriod.DAY -> SimpleDateFormat("MMM d", Locale.getDefault())
-            ChartPeriod.WEEK -> SimpleDateFormat("EEE", Locale.getDefault())
+            ChartPeriod.WEEK -> SimpleDateFormat("MMM d", Locale.getDefault())
             ChartPeriod.MONTH -> SimpleDateFormat("MMM yy", Locale.getDefault())
             ChartPeriod.YEAR -> SimpleDateFormat("yyyy", Locale.getDefault())
         }
 
-        val grouped = filtered.groupBy { fmt.format(Date(it.timestamp)) }
+        val grouped = filtered.groupBy { tx ->
+            if (period == ChartPeriod.WEEK) {
+                val cal = Calendar.getInstance().apply {
+                    timeInMillis = tx.timestamp
+                    set(Calendar.DAY_OF_WEEK, firstDayOfWeek)
+                }
+                fmt.format(cal.time)
+            } else {
+                fmt.format(Date(tx.timestamp))
+            }
+        }
 
         data class ChartEntry(val label: String, val total: Double, val count: Int, val minTimestamp: Long)
         val entries = grouped.map { (label, txs) ->
@@ -191,21 +278,14 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
             .map { Triple(it.label, it.total, it.count) }
     }
 
-    private val _clients = MutableStateFlow<List<SavedClient>>(emptyList())
-    val clients: StateFlow<List<SavedClient>> = _clients.asStateFlow()
-
-    fun fetchClients() {
-        viewModelScope.launch {
-            repository.getClientsFlow().collect { list ->
-                _clients.value = list
-            }
-        }
-    }
+    val clients: StateFlow<List<SavedClient>> = _currentWorkspaceId.flatMapLatest { id ->
+        repository.currentWorkspaceId = id
+        repository.getClientsFlow()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     suspend fun saveClient(client: SavedClient) {
         try {
             repository.saveClientToCloud(client)
-            fetchClients() // Refresh
         } catch (e: Exception) {
             android.util.Log.e("StonksError", "Failed to save client: ${e.message}")
         }
@@ -214,22 +294,61 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
     suspend fun deleteClient(clientId: String) {
         try {
             repository.deleteClientFromCloud(clientId)
-            fetchClients() // Refresh
         } catch (e: Exception) {
             android.util.Log.e("StonksError", "Failed to delete client: ${e.message}")
         }
     }
 
     fun setWorkspace(id: String) { _currentWorkspaceId.value = id }
-    fun createWorkspace(name: String) = repository.createWorkspace(name)
-    fun deleteWorkspace(id: String) = repository.deleteWorkspace(id)
+    fun updateImgbbKey(newKey: String) { repository.imgbbKey = newKey.trim() }
+    fun hasImgbbKey(): Boolean = repository.imgbbKey.isNotBlank()
+    fun createWorkspace(name: String): String = repository.createWorkspace(name)
+    fun deleteWorkspace(id: String) {
+        viewModelScope.launch {
+            try {
+                repository.deleteWorkspace(id)
+            } catch (e: Exception) {
+                android.util.Log.e("StonksError", "Failed to delete workspace: ${e.message}")
+            }
+        }
+    }
     fun updateWorkspaceName(wId: String, name: String) = repository.updateWorkspaceName(wId, name)
     fun addProfile(name: String) = repository.addProfile(name)
     fun deleteProfile(name: String) = repository.deleteProfile(name)
     fun addPaymentType(name: String) = repository.addPaymentType(name)
     fun deletePaymentType(name: String) = repository.deletePaymentType(name)
-    fun deductStock(id: String, qty: Int) = repository.adjustStock(id, qty)
+    fun deductStock(id: String, qty: Int) = repository.adjustStock(id, -kotlin.math.abs(qty))
     fun addInventoryItem(name: String, price: Double, stock: Int) = repository.addInventoryItem(name, price, stock)
     fun deleteInventoryItem(id: String) = repository.deleteInventoryItem(id)
-    fun deleteTransaction(id: String) = repository.delete(id)
+
+    fun deleteTransaction(id: String) {
+        viewModelScope.launch {
+            try {
+                val tx = allTransactions.value.find { it.id == id }
+                repository.delete(id)
+                if (tx != null && tx.affectsStock) {
+                    val reversal = -CalculationUtils.calculateStockDelta(tx.type, tx.quantity)
+                    findInventoryItemId(tx.itemName)?.let { repository.adjustStock(it, reversal) }
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("StonksError", "Failed to delete transaction: ${e.message}")
+            }
+        }
+    }
+
+    fun deleteTransactionBatch(transactions: List<Transaction>) {
+        viewModelScope.launch {
+            try {
+                transactions.forEach { tx ->
+                    repository.delete(tx.id)
+                    if (tx.affectsStock) {
+                        val reversal = -CalculationUtils.calculateStockDelta(tx.type, tx.quantity)
+                        findInventoryItemId(tx.itemName)?.let { repository.adjustStock(it, reversal) }
+                    }
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("StonksError", "Failed to delete transaction batch: ${e.message}")
+            }
+        }
+    }
 }

@@ -1,71 +1,128 @@
 package com.trin.stonks.ui.theme
 
+import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 
-// ----------------------------------------------------------------
-//  LIGHT SCHEME – white cards, black text, subtle grey accents
-// ----------------------------------------------------------------
 private val LightColorScheme = lightColorScheme(
-    primary = Color(0xFF212121),             // dark charcoal for icons / highlights
+    primary = Emerald600,
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFE0E0E0),    // light grey container (no pink!)
-    onPrimaryContainer = Color(0xFF1A1A1A),
-    secondary = Color(0xFF616161),           // mid grey for secondary elements
+    primaryContainer = Emerald100,
+    onPrimaryContainer = Emerald900,
+    secondary = Color(0xFF475569),
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFE0E0E0),
-    onSecondaryContainer = Color(0xFF1A1A1A),
-    tertiary = Color(0xFF757575),
+    secondaryContainer = LightSurfaceVariant,
+    onSecondaryContainer = LightOnSurface,
+    tertiary = Color(0xFF2563EB),
     onTertiary = Color.White,
-    background = Color(0xFFF8F9FA),
-    onBackground = Color(0xFF1A1A1A),
-    surface = Color.White,
-    onSurface = Color(0xFF1A1A1A),
-    surfaceVariant = Color(0xFFF1F1F1),      // subtle variant for cards/sheets
-    onSurfaceVariant = Color(0xFF4A4A4A),
-    outline = Color(0xFFBDBDBD),
-    outlineVariant = Color(0xFFE0E0E0),
-    error = Color(0xFFD32F2F),               // match your expense red
-    onError = Color.White
+    background = LightBackground,
+    onBackground = LightOnSurface,
+    surface = LightSurface,
+    onSurface = LightOnSurface,
+    surfaceVariant = LightSurfaceVariant,
+    onSurfaceVariant = LightOnSurfaceVariant,
+    outline = LightOutline,
+    outlineVariant = LightOutlineVariant,
+    error = Color(0xFFDC2626),
+    onError = Color.White,
+    errorContainer = Color(0xFFFEE2E2),
+    onErrorContainer = Color(0xFF991B1B)
 )
 
-// ----------------------------------------------------------------
-//  DARK SCHEME – dark surfaces, white text
-// ----------------------------------------------------------------
 private val DarkColorScheme = darkColorScheme(
-    primary = Color(0xFFFAFAFA),             // light icons / highlights
-    onPrimary = Color(0xFF121212),
-    primaryContainer = Color(0xFF424242),
-    onPrimaryContainer = Color(0xFFE0E0E0),
-    secondary = Color(0xFFBDBDBD),
-    onSecondary = Color(0xFF121212),
-    secondaryContainer = Color(0xFF424242),
-    onSecondaryContainer = Color(0xFFE0E0E0),
-    tertiary = Color(0xFF9E9E9E),
-    onTertiary = Color(0xFF121212),
-    background = Color(0xFF121212),
-    onBackground = Color(0xFFE0E0E0),
-    surface = Color(0xFF1E1E1E),
-    onSurface = Color(0xFFE0E0E0),
-    surfaceVariant = Color(0xFF2C2C2C),
-    onSurfaceVariant = Color(0xFFBDBDBD),
-    outline = Color(0xFF616161),
-    outlineVariant = Color(0xFF424242),
-    error = Color(0xFFEF5350),
-    onError = Color(0xFF121212)
+    primary = Emerald400,
+    onPrimary = Color(0xFF042218),
+    primaryContainer = Emerald950,
+    onPrimaryContainer = Color(0xFFA7F3D0),
+    secondary = Color(0xFF94A3B8),
+    onSecondary = Color(0xFF0F172A),
+    secondaryContainer = DarkSurfaceVariant,
+    onSecondaryContainer = DarkOnSurface,
+    tertiary = Color(0xFF60A5FA),
+    onTertiary = Color(0xFF0C1A36),
+    background = DarkBackground,
+    onBackground = DarkOnSurface,
+    surface = DarkSurface,
+    onSurface = DarkOnSurface,
+    surfaceVariant = DarkSurfaceVariant,
+    onSurfaceVariant = DarkOnSurfaceVariant,
+    outline = DarkOutline,
+    outlineVariant = DarkOutlineVariant,
+    error = Color(0xFFF87171),
+    onError = Color(0xFF2B0A0A),
+    errorContainer = Color(0xFF3B181B),
+    onErrorContainer = Color(0xFFFCA5A5)
 )
+
+private val StonksShapes = Shapes(
+    small = RoundedCornerShape(10.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(18.dp),
+    extraLarge = RoundedCornerShape(24.dp)
+)
+
+val LocalCurrencySymbol = staticCompositionLocalOf { "RM" }
+
+object StonksThemeTokens {
+    val colors: StonksSemanticColors
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalStonksColors.current
+
+    val currencySymbol: String
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalCurrencySymbol.current
+}
 
 @Composable
 fun StonksTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    currencySymbol: String = "RM",
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val semanticColors = if (darkTheme) DarkStonksColors else LightStonksColors
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        content = content
-    )
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window
+            if (window != null) {
+                @Suppress("DEPRECATION")
+                window.statusBarColor = colorScheme.surface.toArgb()
+                @Suppress("DEPRECATION")
+                window.navigationBarColor = colorScheme.background.toArgb()
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.isAppearanceLightStatusBars = !darkTheme
+                controller.isAppearanceLightNavigationBars = !darkTheme
+            }
+        }
+    }
+
+    CompositionLocalProvider(
+        LocalStonksColors provides semanticColors,
+        LocalCurrencySymbol provides currencySymbol
+    ) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = StonksTypography,
+            shapes = StonksShapes,
+            content = content
+        )
+    }
 }

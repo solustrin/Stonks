@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Bar 1 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M31,64 C31,61.8 32.8,60 35,60 L39,60 C41.2,60 43,61.8 43,64 L43,75 C43,76.6 41.6,78 40,78 L34,78 C32.4,78 31,76.6 31,75 Z" />
+
+    <!-- Bar 2 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48,54 C48,51.8 49.8,50 52,50 L56,50 C58.2,50 60,51.8 60,54 L60,75 C60,76.6 58.6,78 57,78 L51,78 C49.4,78 48,76.6 48,75 Z" />
+
+    <!-- Bar 3 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M65,45 C65,42.8 66.8,41 69,41 L73,41 C75.2,41 77,42.8 77,45 L77,75 C77,76.6 75.6,78 74,78 L68,78 C66.4,78 65,76.6 65,75 Z" />
+
+    <!-- Ascending Trend Line & Arrowhead -->
+    <path
+        android:pathData="M31,50 L46.5,38 L56.5,44 L75.5,28"
+        android:strokeWidth="4.6"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M65.5,27.5 L76.5,27.5 L76.5,38.5"
+        android:strokeWidth="4.6"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

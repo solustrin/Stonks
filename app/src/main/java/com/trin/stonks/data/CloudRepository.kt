@@ -27,7 +27,7 @@ data class Workspace(val id: String = "", val name: String = "")
 
 class CloudRepository(
     private val db: FirebaseFirestore,
-    private val imgbbKey: String
+    var imgbbKey: String
 ) {
     private val imgBBService = Retrofit.Builder()
         .baseUrl("https://api.imgbb.com/")
@@ -36,13 +36,6 @@ class CloudRepository(
         .create(ImgBBService::class.java)
 
     var currentWorkspaceId: String = "default"
-
-    init {
-        val settings = FirebaseFirestoreSettings.Builder()
-            .setLocalCacheSettings(PersistentCacheSettings.newBuilder().setSizeBytes(104857600L).build())
-            .build()
-        db.firestoreSettings = settings
-    }
 
     private fun workspaceRef() = db.collection("workspaces").document(currentWorkspaceId)
     private fun transactionsRef() = workspaceRef().collection("transactions")
@@ -60,14 +53,43 @@ class CloudRepository(
         awaitClose { sub.remove() }
     }
 
-    fun createWorkspace(name: String) = db.collection("workspaces").document().set(mapOf("name" to name))
-    fun deleteWorkspace(id: String) = db.collection("workspaces").document(id).delete()
+    fun createWorkspace(name: String): String {
+        val docRef = db.collection("workspaces").document()
+        docRef.set(mapOf("name" to name))
+        return docRef.id
+    }
+
+    suspend fun deleteWorkspace(id: String) {
+        val wsRef = db.collection("workspaces").document(id)
+        val subcollections = listOf(
+            "transactions",
+            "inventory",
+            "profiles",
+            "paymentTypes",
+            "invoices",
+            "clients",
+            "metadata"
+        )
+        for (subName in subcollections) {
+            val snap = wsRef.collection(subName).get().await()
+            val docs = snap.documents
+            for (chunk in docs.chunked(450)) {
+                val batch = db.batch()
+                chunk.forEach { batch.delete(it.reference) }
+                batch.commit().await()
+            }
+        }
+        wsRef.delete().await()
+    }
+
     fun updateWorkspaceName(wId: String, name: String) = db.collection("workspaces").document(wId).update("name", name)
 
     suspend fun uploadReceipt(imageBytes: ByteArray): String? {
+        val key = imgbbKey.trim()
+        if (key.isBlank()) return null
         return try {
             val body = MultipartBody.Part.createFormData("image", "receipt.jpg", imageBytes.toRequestBody("image/jpeg".toMediaType()))
-            imgBBService.uploadImage(imgbbKey, body).data.url
+            imgBBService.uploadImage(key, body).data.url
         } catch (e: Exception) { null }
     }
 
@@ -82,7 +104,9 @@ class CloudRepository(
         pt: String,
         bid: String,
         note: String,
-        receiptUrl: String? = null
+        affectsStock: Boolean,
+        receiptUrl: String? = null,
+        removeReceipt: Boolean = false
     ) {
         val updates = mutableMapOf<String, Any>(
             "type" to type,
@@ -93,9 +117,13 @@ class CloudRepository(
             "createdBy" to cb,
             "paymentType" to pt,
             "batchId" to bid,
-            "note" to note
+            "note" to note,
+            "affectsStock" to affectsStock
         )
-        receiptUrl?.let { updates["receiptUrl"] = it }
+        when {
+            receiptUrl != null -> updates["receiptUrl"] = receiptUrl
+            removeReceipt -> updates["receiptUrl"] = FieldValue.delete()
+        }
         transactionsRef().document(id).update(updates)
     }
 
@@ -155,6 +183,15 @@ class CloudRepository(
             .collection("invoices")
             .document(invoiceNumber)
             .delete()
+            .await()
+    }
+
+    suspend fun updateCloudInvoiceStatus(invoiceNumber: String, status: String) {
+        db.collection("workspaces")
+            .document(currentWorkspaceId)
+            .collection("invoices")
+            .document(invoiceNumber)
+            .update("status", status)
             .await()
     }
 
@@ -238,13 +275,18 @@ class CloudRepository(
         awaitClose { sub.remove() }
     }
 
-    suspend fun upsertInventoryItem(name: String, price: Double) {
+    suspend fun upsertInventoryItem(name: String, price: Double, updatePrice: Boolean = true): String {
         val snap = inventoryRef().whereEqualTo("name", name).get().await()
-        if (snap.isEmpty) {
-            inventoryRef().add(mapOf("name" to name, "defaultPrice" to price, "currentStock" to 0))
+        return if (snap.isEmpty) {
+            val docRef = inventoryRef().document()
+            docRef.set(mapOf("name" to name, "defaultPrice" to price, "currentStock" to 0)).await()
+            docRef.id
         } else {
             val doc = snap.documents.first()
-            doc.reference.update("defaultPrice", price)
+            if (updatePrice && price > 0.0) {
+                doc.reference.update("defaultPrice", price)
+            }
+            doc.id
         }
     }
 

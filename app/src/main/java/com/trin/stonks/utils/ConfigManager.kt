@@ -47,6 +47,10 @@ object ConfigManager {
         return getPrefs(context).getString(KEY_IMGBB_KEY, null)
     }
 
+    fun updateImgbbKey(context: Context, imgbbKey: String) {
+        getPrefs(context).edit().putString(KEY_IMGBB_KEY, imgbbKey.trim()).apply()
+    }
+
     fun hasConfig(context: Context): Boolean {
         return getPrefs(context).getBoolean(KEY_CONFIG_EXISTS, false)
     }
