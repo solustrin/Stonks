@@ -69,8 +69,10 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -79,6 +81,7 @@ import androidx.compose.ui.unit.sp
 import com.trin.stonks.data.AccountingViewModel
 import com.trin.stonks.data.InventoryItem
 import com.trin.stonks.data.InventoryStats
+import com.trin.stonks.ui.components.AnimatedCurrencyText
 import com.trin.stonks.ui.components.EmptyStateCard
 import com.trin.stonks.ui.components.LegendItem
 import com.trin.stonks.ui.components.SectionHeader
@@ -114,10 +117,12 @@ fun InventoryScreen(
     viewModel: AccountingViewModel,
     currentWorkspaceName: String = "Workspace",
     lowStockThreshold: Int = 5,
+    stockWarningsEnabled: Boolean = true,
     snackbarHostState: SnackbarHostState,
     scope: CoroutineScope
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val statsList by viewModel.inventoryStats.collectAsState()
     val semanticColors = StonksThemeTokens.colors
     val currency = StonksThemeTokens.currencySymbol
@@ -139,10 +144,10 @@ fun InventoryScreen(
     var sortType by remember { mutableStateOf(InventorySortType.PROFIT_DESC) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
 
-    val totalInventoryValue = statsList.sumOf { it.item.currentStock * it.item.defaultPrice }
-    val overallItemProfit = statsList.sumOf { it.netProfit }
-    val outOfStockCount = statsList.count { it.item.currentStock <= 0 }
-    val lowStockCount = statsList.count { it.item.currentStock in 1..lowStockThreshold }
+    val totalInventoryValue = remember(statsList) { statsList.sumOf { it.item.currentStock * it.item.defaultPrice } }
+    val overallItemProfit = remember(statsList) { statsList.sumOf { it.netProfit } }
+    val outOfStockCount = remember(statsList) { statsList.count { it.item.currentStock <= 0 } }
+    val lowStockCount = remember(statsList, lowStockThreshold) { statsList.count { it.item.currentStock in 1..lowStockThreshold } }
     val alertCount = outOfStockCount + lowStockCount
 
     val filteredAndSortedList = remember(statsList, searchQuery, stockFilter, sortType, lowStockThreshold) {
@@ -206,7 +211,7 @@ fun InventoryScreen(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            if (alertCount > 0) {
+                            if (stockWarningsEnabled && alertCount > 0) {
                                 Surface(
                                     onClick = {
                                         stockFilter = if (outOfStockCount > 0) StockFilter.OUT_OF_STOCK else StockFilter.LOW_STOCK
@@ -225,11 +230,11 @@ fun InventoryScreen(
                             }
                         }
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = CalculationUtils.formatCurrency(totalInventoryValue, currency),
+                        AnimatedCurrencyText(
+                            amount = totalInventoryValue,
+                            currencySymbol = currency,
                             fontSize = 32.sp,
                             fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = (-0.5).sp,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Spacer(modifier = Modifier.height(14.dp))
@@ -438,22 +443,25 @@ fun InventoryScreen(
             items(filteredAndSortedList, key = { it.item.id }) { stats ->
                 val item = stats.item
                 val stockBadgeBg = when {
+                    !stockWarningsEnabled -> MaterialTheme.colorScheme.surfaceVariant
                     item.currentStock <= 0 -> semanticColors.expenseContainer
                     item.currentStock <= lowStockThreshold -> semanticColors.warningContainer
                     else -> semanticColors.profitContainer
                 }
                 val stockBadgeFg = when {
+                    !stockWarningsEnabled -> MaterialTheme.colorScheme.onSurfaceVariant
                     item.currentStock <= 0 -> semanticColors.expense
                     item.currentStock <= lowStockThreshold -> semanticColors.warning
                     else -> semanticColors.profit
                 }
                 val stockLabel = when {
+                    !stockWarningsEnabled -> "${item.currentStock} in stock"
                     item.currentStock <= 0 -> "Out of stock"
                     item.currentStock <= lowStockThreshold -> "Low: ${item.currentStock} left"
                     else -> "${item.currentStock} in stock"
                 }
 
-                StonksCard(modifier = Modifier.fillMaxWidth()) {
+                StonksCard(modifier = Modifier.fillMaxWidth().animateItem()) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -535,6 +543,7 @@ fun InventoryScreen(
                             Surface(
                                 onClick = {
                                     if (item.currentStock > 0) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         viewModel.adjustStock(item.id, -1)
                                     }
                                 },
@@ -562,7 +571,10 @@ fun InventoryScreen(
                                 }
                             }
                             Surface(
-                                onClick = { viewModel.adjustStock(item.id, 1) },
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    viewModel.adjustStock(item.id, 1)
+                                },
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))

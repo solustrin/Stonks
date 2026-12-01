@@ -1,6 +1,7 @@
 package com.trin.stonks.data
 
-import androidx.lifecycle.*
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.trin.stonks.utils.CalculationUtils
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
@@ -8,20 +9,34 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
 
-data class InventoryStats(val item: InventoryItem, val totalRevenue: Double, val totalCost: Double, val netProfit: Double)
+data class InventoryStats(
+    val item: InventoryItem,
+    val totalRevenue: Double,
+    val totalCost: Double,
+    val netProfit: Double
+)
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class AccountingViewModel(private val repository: CloudRepository) : ViewModel() {
+class AccountingViewModel(private val repository: StonksRepository) : ViewModel() {
+
+    val storageMode: StorageMode get() = repository.storageMode
+
+    private val _receiptStorageMode = MutableStateFlow(repository.receiptStorageMode)
+    val receiptStorageMode: StateFlow<ReceiptStorageMode> = _receiptStorageMode.asStateFlow()
+
     private val _currentWorkspaceId = MutableStateFlow("default")
     val currentWorkspaceId: StateFlow<String> = _currentWorkspaceId
+
     val cloudInvoices: StateFlow<List<CloudInvoice>> = _currentWorkspaceId.flatMapLatest { id ->
         repository.currentWorkspaceId = id
         repository.getCloudInvoicesFlow()
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     suspend fun peekNextInvoiceNumber(): Int = repository.peekNextInvoiceNumber()
     suspend fun getAndIncrementInvoiceNumber(): Int = repository.getAndIncrementInvoiceNumber()
 
-    val workspaces: StateFlow<List<Workspace>> = repository.getWorkspacesFlow().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val workspaces: StateFlow<List<Workspace>> = repository.getWorkspacesFlow()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allTransactions: StateFlow<List<Transaction>> = _currentWorkspaceId.flatMapLatest { id ->
         repository.currentWorkspaceId = id
@@ -31,31 +46,43 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
     val profiles: StateFlow<List<String>> = _currentWorkspaceId.flatMapLatest { id ->
         repository.currentWorkspaceId = id
         repository.getProfiles()
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), listOf("Guest"))
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val paymentTypes: StateFlow<List<String>> = _currentWorkspaceId.flatMapLatest { id ->
         repository.currentWorkspaceId = id
         repository.getPaymentTypes()
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), listOf("Cash"))
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val uniqueItemNames: StateFlow<List<String>> = allTransactions.map { list ->
         list.map { it.itemName }.filter { !it.contains(",") }.distinct().sorted()
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val totalRevenue: StateFlow<Double> = allTransactions.map { list -> list.filter { it.type == "SALE" }.sumOf { it.amount } }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
-    val totalExpenses: StateFlow<Double> = allTransactions.map { list -> list.filter { it.type == "EXPENSE" }.sumOf { it.amount } }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
-    val netProfit: StateFlow<Double> = combine(totalRevenue, totalExpenses) { r, e -> r - e }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+    val totalRevenue: StateFlow<Double> = allTransactions
+        .map { list -> list.filter { it.type == "SALE" }.sumOf { it.amount } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+
+    val totalExpenses: StateFlow<Double> = allTransactions
+        .map { list -> list.filter { it.type == "EXPENSE" }.sumOf { it.amount } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+
+    val netProfit: StateFlow<Double> = combine(totalRevenue, totalExpenses) { r, e -> r - e }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
 
     val inventory: StateFlow<List<InventoryItem>> = _currentWorkspaceId.flatMapLatest { id ->
         repository.currentWorkspaceId = id
         repository.getInventoryFlow()
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    // Optimized O(N + M) aggregation by pre-grouping transactions by lowercase item name
     val inventoryStats: StateFlow<List<InventoryStats>> = combine(inventory, allTransactions) { inv, txs ->
+        val txByName = txs.groupBy { it.itemName.lowercase(Locale.ROOT) }
         inv.map { stock ->
-            val related = txs.filter { it.itemName.equals(stock.name, ignoreCase = true) }
-            val rev = related.filter { it.type == "SALE" }.sumOf { it.amount }
-            val cost = related.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+            val related = txByName[stock.name.lowercase(Locale.ROOT)].orEmpty()
+            var rev = 0.0
+            var cost = 0.0
+            for (tx in related) {
+                if (tx.type == "SALE") rev += tx.amount else cost += tx.amount
+            }
             InventoryStats(stock, rev, cost, rev - cost)
         }.sortedByDescending { it.netProfit }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -80,8 +107,6 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
                 val batchId = if (items.size > 1) UUID.randomUUID().toString() else ""
                 val timestamp = customTimestamp ?: System.currentTimeMillis()
 
-                // Only upsert inventory items when stock tracking is enabled for this transaction,
-                // preventing one-off expenses like "Rent" from cluttering stock items or overwriting selling prices.
                 val resolvedItemIds = mutableMapOf<String, String>()
                 if (affectsStock) {
                     val isSale = type == "SALE"
@@ -253,12 +278,11 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
             ChartPeriod.YEAR -> SimpleDateFormat("yyyy", Locale.getDefault())
         }
 
+        val cal = Calendar.getInstance()
         val grouped = filtered.groupBy { tx ->
             if (period == ChartPeriod.WEEK) {
-                val cal = Calendar.getInstance().apply {
-                    timeInMillis = tx.timestamp
-                    set(Calendar.DAY_OF_WEEK, firstDayOfWeek)
-                }
+                cal.timeInMillis = tx.timestamp
+                cal.set(Calendar.DAY_OF_WEEK, cal.firstDayOfWeek)
                 fmt.format(cal.time)
             } else {
                 fmt.format(Date(tx.timestamp))
@@ -299,10 +323,30 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
         }
     }
 
-    fun setWorkspace(id: String) { _currentWorkspaceId.value = id }
-    fun updateImgbbKey(newKey: String) { repository.imgbbKey = newKey.trim() }
+    fun setWorkspace(id: String) {
+        repository.currentWorkspaceId = id
+        _currentWorkspaceId.value = id
+    }
+
+    fun updateImgbbKey(newKey: String) {
+        repository.imgbbKey = newKey.trim()
+    }
+
+    fun updateReceiptStorageMode(mode: ReceiptStorageMode) {
+        val resolved = if (storageMode == StorageMode.LOCAL) ReceiptStorageMode.LOCAL else mode
+        repository.receiptStorageMode = resolved
+        _receiptStorageMode.value = resolved
+    }
+
     fun hasImgbbKey(): Boolean = repository.imgbbKey.isNotBlank()
-    fun createWorkspace(name: String): String = repository.createWorkspace(name)
+    fun hasReceiptSupport(): Boolean = repository.hasReceiptSupport()
+
+    fun createWorkspace(
+        name: String,
+        defaultUser: String = "Owner",
+        defaultPaymentMethod: String = "Cash"
+    ): String = repository.createWorkspace(name, defaultUser, defaultPaymentMethod)
+
     fun deleteWorkspace(id: String) {
         viewModelScope.launch {
             try {
@@ -312,14 +356,33 @@ class AccountingViewModel(private val repository: CloudRepository) : ViewModel()
             }
         }
     }
+
     fun updateWorkspaceName(wId: String, name: String) = repository.updateWorkspaceName(wId, name)
+
     fun addProfile(name: String) = repository.addProfile(name)
-    fun deleteProfile(name: String) = repository.deleteProfile(name)
+
+    fun canDeleteProfile(): Boolean = profiles.value.size > 1
+
+    fun deleteProfile(name: String): Boolean {
+        if (profiles.value.size <= 1) return false
+        return repository.deleteProfile(name)
+    }
+
     fun addPaymentType(name: String) = repository.addPaymentType(name)
-    fun deletePaymentType(name: String) = repository.deletePaymentType(name)
+
+    fun canDeletePaymentType(): Boolean = paymentTypes.value.size > 1
+
+    fun deletePaymentType(name: String): Boolean {
+        if (paymentTypes.value.size <= 1) return false
+        return repository.deletePaymentType(name)
+    }
+
     fun deductStock(id: String, qty: Int) = repository.adjustStock(id, -kotlin.math.abs(qty))
     fun addInventoryItem(name: String, price: Double, stock: Int) = repository.addInventoryItem(name, price, stock)
     fun deleteInventoryItem(id: String) = repository.deleteInventoryItem(id)
+
+    fun exportLocalBackupJson(): String? = repository.exportLocalBackupJson()
+    fun importLocalBackupJson(json: String): Result<Int> = repository.importLocalBackupJson(json)
 
     fun deleteTransaction(id: String) {
         viewModelScope.launch {

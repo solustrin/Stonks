@@ -1,10 +1,13 @@
 package com.trin.stonks.data
 
 import com.google.firebase.firestore.*
+import com.trin.stonks.utils.LocalReceiptStorage
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -14,6 +17,7 @@ import retrofit2.http.Multipart
 import retrofit2.http.POST
 import retrofit2.http.Part
 import retrofit2.http.Query
+import java.io.File
 
 interface ImgBBService {
     @Multipart
@@ -27,15 +31,19 @@ data class Workspace(val id: String = "", val name: String = "")
 
 class CloudRepository(
     private val db: FirebaseFirestore,
-    var imgbbKey: String
-) {
+    override var imgbbKey: String,
+    override var receiptStorageMode: ReceiptStorageMode = if (imgbbKey.isNotBlank()) ReceiptStorageMode.IMGBB else ReceiptStorageMode.LOCAL,
+    private val localReceiptDir: File? = null
+) : StonksRepository {
+    override val storageMode: StorageMode = StorageMode.CLOUD
+
     private val imgBBService = Retrofit.Builder()
         .baseUrl("https://api.imgbb.com/")
         .addConverterFactory(GsonConverterFactory.create())
         .build()
         .create(ImgBBService::class.java)
 
-    var currentWorkspaceId: String = "default"
+    override var currentWorkspaceId: String = "default"
 
     private fun workspaceRef() = db.collection("workspaces").document(currentWorkspaceId)
     private fun transactionsRef() = workspaceRef().collection("transactions")
@@ -44,22 +52,30 @@ class CloudRepository(
     private fun paymentTypesRef() = workspaceRef().collection("paymentTypes")
     private fun metadataRef() = workspaceRef().collection("metadata").document("counter")
 
-
     // --- Workspace ---
-    fun getWorkspacesFlow(): Flow<List<Workspace>> = callbackFlow {
+    override fun getWorkspacesFlow(): Flow<List<Workspace>> = callbackFlow {
         val sub = db.collection("workspaces").addSnapshotListener { snap, _ ->
             trySend(snap?.documents?.map { Workspace(it.id, it.getString("name") ?: "Unnamed") } ?: emptyList())
         }
         awaitClose { sub.remove() }
     }
 
-    fun createWorkspace(name: String): String {
+    override fun createWorkspace(
+        name: String,
+        defaultUser: String,
+        defaultPaymentMethod: String
+    ): String {
         val docRef = db.collection("workspaces").document()
-        docRef.set(mapOf("name" to name))
+        val cleanName = name.trim().ifBlank { "My Workspace" }
+        val cleanUser = defaultUser.trim().ifBlank { "Owner" }
+        val cleanPayment = defaultPaymentMethod.trim().ifBlank { "Cash" }
+        docRef.set(mapOf("name" to cleanName))
+        docRef.collection("profiles").document(cleanUser).set(mapOf("name" to cleanUser))
+        docRef.collection("paymentTypes").document(cleanPayment).set(mapOf("name" to cleanPayment))
         return docRef.id
     }
 
-    suspend fun deleteWorkspace(id: String) {
+    override suspend fun deleteWorkspace(id: String) {
         val wsRef = db.collection("workspaces").document(id)
         val subcollections = listOf(
             "transactions",
@@ -82,18 +98,37 @@ class CloudRepository(
         wsRef.delete().await()
     }
 
-    fun updateWorkspaceName(wId: String, name: String) = db.collection("workspaces").document(wId).update("name", name)
-
-    suspend fun uploadReceipt(imageBytes: ByteArray): String? {
-        val key = imgbbKey.trim()
-        if (key.isBlank()) return null
-        return try {
-            val body = MultipartBody.Part.createFormData("image", "receipt.jpg", imageBytes.toRequestBody("image/jpeg".toMediaType()))
-            imgBBService.uploadImage(key, body).data.url
-        } catch (e: Exception) { null }
+    override fun updateWorkspaceName(wId: String, name: String) {
+        db.collection("workspaces").document(wId).update("name", name)
     }
 
-    fun update(
+    override suspend fun uploadReceipt(imageBytes: ByteArray): String? {
+        if (receiptStorageMode == ReceiptStorageMode.LOCAL && localReceiptDir != null) {
+            return withContext(Dispatchers.IO) {
+                LocalReceiptStorage.saveReceiptBytes(localReceiptDir, imageBytes)
+            }
+        }
+        val key = imgbbKey.trim()
+        if (key.isBlank()) {
+            return if (localReceiptDir != null) {
+                withContext(Dispatchers.IO) {
+                    LocalReceiptStorage.saveReceiptBytes(localReceiptDir, imageBytes)
+                }
+            } else null
+        }
+        return try {
+            val body = MultipartBody.Part.createFormData(
+                "image",
+                "receipt.jpg",
+                imageBytes.toRequestBody("image/jpeg".toMediaType())
+            )
+            imgBBService.uploadImage(key, body).data.url
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override fun update(
         id: String,
         type: String,
         name: String,
@@ -105,8 +140,8 @@ class CloudRepository(
         bid: String,
         note: String,
         affectsStock: Boolean,
-        receiptUrl: String? = null,
-        removeReceipt: Boolean = false
+        receiptUrl: String?,
+        removeReceipt: Boolean
     ) {
         val updates = mutableMapOf<String, Any>(
             "type" to type,
@@ -127,7 +162,7 @@ class CloudRepository(
         transactionsRef().document(id).update(updates)
     }
 
-    fun updateInventoryItem(id: String, name: String, price: Double, stock: Int) {
+    override fun updateInventoryItem(id: String, name: String, price: Double, stock: Int) {
         inventoryRef().document(id).update(
             mapOf(
                 "name" to name,
@@ -137,30 +172,26 @@ class CloudRepository(
         )
     }
 
-    // Just reads the counter to show on the screen (does not increase it)
-    suspend fun peekNextInvoiceNumber(): Int {
+    override suspend fun peekNextInvoiceNumber(): Int {
         return try {
             val snap = metadataRef().get().await()
             val current = snap.getLong("lastInvoiceNumber") ?: 0L
             (current + 1).toInt()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             1
         }
     }
 
-    // Locks in the number and increases it in the database when saving
-    suspend fun getAndIncrementInvoiceNumber(): Int {
+    override suspend fun getAndIncrementInvoiceNumber(): Int {
         return try {
             db.runTransaction<Int> { transaction ->
                 val snap = transaction.get(metadataRef())
                 val current = snap.getLong("lastInvoiceNumber") ?: 0L
                 val next = current + 1
-
                 transaction.set(metadataRef(), mapOf("lastInvoiceNumber" to next))
-
                 next.toInt()
             }.await()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             1
         }
     }
@@ -168,7 +199,7 @@ class CloudRepository(
     // ============================================================
     // INVOICES (Cloud sync)
     // ============================================================
-    suspend fun saveInvoiceToCloud(invoice: CloudInvoice) {
+    override suspend fun saveInvoiceToCloud(invoice: CloudInvoice) {
         db.collection("workspaces")
             .document(currentWorkspaceId)
             .collection("invoices")
@@ -177,7 +208,7 @@ class CloudRepository(
             .await()
     }
 
-    suspend fun deleteCloudInvoice(invoiceNumber: String) {
+    override suspend fun deleteCloudInvoice(invoiceNumber: String) {
         db.collection("workspaces")
             .document(currentWorkspaceId)
             .collection("invoices")
@@ -186,7 +217,7 @@ class CloudRepository(
             .await()
     }
 
-    suspend fun updateCloudInvoiceStatus(invoiceNumber: String, status: String) {
+    override suspend fun updateCloudInvoiceStatus(invoiceNumber: String, status: String) {
         db.collection("workspaces")
             .document(currentWorkspaceId)
             .collection("invoices")
@@ -195,7 +226,7 @@ class CloudRepository(
             .await()
     }
 
-    fun getCloudInvoicesFlow(): Flow<List<CloudInvoice>> = callbackFlow {
+    override fun getCloudInvoicesFlow(): Flow<List<CloudInvoice>> = callbackFlow {
         val sub = db.collection("workspaces")
             .document(currentWorkspaceId)
             .collection("invoices")
@@ -213,7 +244,7 @@ class CloudRepository(
     // ============================================================
     private fun clientsRef() = workspaceRef().collection("clients")
 
-    fun getClientsFlow(): Flow<List<SavedClient>> = callbackFlow {
+    override fun getClientsFlow(): Flow<List<SavedClient>> = callbackFlow {
         val sub = clientsRef().orderBy("name").addSnapshotListener { snap, _ ->
             trySend(snap?.documents?.mapNotNull {
                 it.toObject(SavedClient::class.java)?.copy(id = it.id)
@@ -222,7 +253,7 @@ class CloudRepository(
         awaitClose { sub.remove() }
     }
 
-    suspend fun saveClientToCloud(client: SavedClient) {
+    override suspend fun saveClientToCloud(client: SavedClient) {
         val docRef = if (client.id.isNotBlank()) {
             clientsRef().document(client.id)
         } else {
@@ -236,26 +267,33 @@ class CloudRepository(
         docRef.set(data).await()
     }
 
-    suspend fun deleteClientFromCloud(clientId: String) {
+    override suspend fun deleteClientFromCloud(clientId: String) {
         clientsRef().document(clientId).delete().await()
     }
 
     // ============================================================
-    // TRANSACTIONS & INVENTORY (unchanged)
+    // TRANSACTIONS & INVENTORY
     // ============================================================
-    fun getAllTransactions(): Flow<List<Transaction>> = callbackFlow {
+    override fun getAllTransactions(): Flow<List<Transaction>> = callbackFlow {
         val sub = transactionsRef()
             .orderBy("timestamp", com.google.firebase.firestore.Query.Direction.DESCENDING)
             .addSnapshotListener { snap, _ ->
                 if (snap != null) {
                     trySend(snap.documents.map { doc ->
                         Transaction(
-                            doc.id, doc.getString("type") ?: "SALE", doc.getString("itemName") ?: "",
-                            doc.getDouble("amount") ?: 0.0, (doc.getLong("quantity") ?: 1L).toInt(),
-                            doc.getDouble("unitPrice") ?: 0.0, doc.getString("createdBy") ?: "Anonymous",
-                            doc.getString("paymentType") ?: "Cash", doc.getString("receiptUrl"),
-                            doc.getLong("timestamp") ?: 0L, doc.getString("batchId") ?: "",
-                            doc.getString("note") ?: "", doc.getBoolean("affectsStock") ?: false
+                            doc.id,
+                            doc.getString("type") ?: "SALE",
+                            doc.getString("itemName") ?: "",
+                            doc.getDouble("amount") ?: 0.0,
+                            (doc.getLong("quantity") ?: 1L).toInt(),
+                            doc.getDouble("unitPrice") ?: 0.0,
+                            doc.getString("createdBy") ?: "Anonymous",
+                            doc.getString("paymentType") ?: "Cash",
+                            doc.getString("receiptUrl"),
+                            doc.getLong("timestamp") ?: 0L,
+                            doc.getString("batchId") ?: "",
+                            doc.getString("note") ?: "",
+                            doc.getBoolean("affectsStock") ?: false
                         )
                     })
                 }
@@ -263,19 +301,31 @@ class CloudRepository(
         awaitClose { sub.remove() }
     }
 
-    fun insert(t: Transaction) = transactionsRef().add(t)
-    fun delete(id: String) = transactionsRef().document(id).delete()
+    override fun insert(t: Transaction) {
+        transactionsRef().add(t)
+    }
 
-    fun getInventoryFlow(): Flow<List<InventoryItem>> = callbackFlow {
+    override fun delete(id: String) {
+        transactionsRef().document(id).delete()
+    }
+
+    override fun getInventoryFlow(): Flow<List<InventoryItem>> = callbackFlow {
         val sub = inventoryRef().orderBy("name").addSnapshotListener { snap, _ ->
             if (snap != null) {
-                trySend(snap.documents.map { InventoryItem(it.id, it.getString("name") ?: "", it.getDouble("defaultPrice") ?: 0.0, it.getLong("currentStock")?.toInt() ?: 0) })
+                trySend(snap.documents.map {
+                    InventoryItem(
+                        it.id,
+                        it.getString("name") ?: "",
+                        it.getDouble("defaultPrice") ?: 0.0,
+                        it.getLong("currentStock")?.toInt() ?: 0
+                    )
+                })
             }
         }
         awaitClose { sub.remove() }
     }
 
-    suspend fun upsertInventoryItem(name: String, price: Double, updatePrice: Boolean = true): String {
+    override suspend fun upsertInventoryItem(name: String, price: Double, updatePrice: Boolean): String {
         val snap = inventoryRef().whereEqualTo("name", name).get().await()
         return if (snap.isEmpty) {
             val docRef = inventoryRef().document()
@@ -290,30 +340,58 @@ class CloudRepository(
         }
     }
 
-    suspend fun getInventoryItemIdByName(name: String): String? {
+    override suspend fun getInventoryItemIdByName(name: String): String? {
         val snap = inventoryRef().whereEqualTo("name", name).get().await()
         return snap.documents.firstOrNull()?.id
     }
 
-    fun adjustStock(itemId: String, adjustment: Int) = inventoryRef().document(itemId).update("currentStock", FieldValue.increment(adjustment.toLong()))
-    fun addInventoryItem(name: String, price: Double, stock: Int) = inventoryRef().add(mapOf("name" to name, "defaultPrice" to price, "currentStock" to stock))
-    fun deleteInventoryItem(id: String) = inventoryRef().document(id).delete()
+    override fun adjustStock(itemId: String, adjustment: Int) {
+        inventoryRef().document(itemId).update("currentStock", FieldValue.increment(adjustment.toLong()))
+    }
 
-    fun getProfiles(): Flow<List<String>> = callbackFlow {
+    override fun addInventoryItem(name: String, price: Double, stock: Int) {
+        inventoryRef().add(mapOf("name" to name, "defaultPrice" to price, "currentStock" to stock))
+    }
+
+    override fun deleteInventoryItem(id: String) {
+        inventoryRef().document(id).delete()
+    }
+
+    override fun getProfiles(): Flow<List<String>> = callbackFlow {
         val sub = profilesRef().orderBy("name").addSnapshotListener { snap, _ ->
             trySend(snap?.documents?.mapNotNull { it.getString("name") } ?: emptyList())
         }
         awaitClose { sub.remove() }
     }
-    fun addProfile(name: String) = profilesRef().document(name).set(mapOf("name" to name))
-    fun deleteProfile(name: String) = profilesRef().document(name).delete()
 
-    fun getPaymentTypes(): Flow<List<String>> = callbackFlow {
+    override fun addProfile(name: String) {
+        val clean = name.trim()
+        if (clean.isNotBlank()) {
+            profilesRef().document(clean).set(mapOf("name" to clean))
+        }
+    }
+
+    override fun deleteProfile(name: String): Boolean {
+        profilesRef().document(name).delete()
+        return true
+    }
+
+    override fun getPaymentTypes(): Flow<List<String>> = callbackFlow {
         val sub = paymentTypesRef().orderBy("name").addSnapshotListener { snap, _ ->
             trySend(snap?.documents?.mapNotNull { it.getString("name") } ?: emptyList())
         }
         awaitClose { sub.remove() }
     }
-    fun addPaymentType(name: String) = paymentTypesRef().document(name).set(mapOf("name" to name))
-    fun deletePaymentType(name: String) = paymentTypesRef().document(name).delete()
+
+    override fun addPaymentType(name: String) {
+        val clean = name.trim()
+        if (clean.isNotBlank()) {
+            paymentTypesRef().document(clean).set(mapOf("name" to clean))
+        }
+    }
+
+    override fun deletePaymentType(name: String): Boolean {
+        paymentTypesRef().document(name).delete()
+        return true
+    }
 }

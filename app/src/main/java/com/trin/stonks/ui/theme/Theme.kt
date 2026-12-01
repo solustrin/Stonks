@@ -1,6 +1,8 @@
 package com.trin.stonks.ui.theme
 
 import android.app.Activity
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -11,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -95,8 +98,23 @@ fun StonksTheme(
     currencySymbol: String = "RM",
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val targetScheme = if (darkTheme) DarkColorScheme else LightColorScheme
     val semanticColors = if (darkTheme) DarkStonksColors else LightStonksColors
+
+    val animSpec = tween<Color>(durationMillis = 280)
+    val bg by animateColorAsState(targetScheme.background, animSpec, label = "theme_bg")
+    val surface by animateColorAsState(targetScheme.surface, animSpec, label = "theme_surface")
+    val surfaceVariant by animateColorAsState(targetScheme.surfaceVariant, animSpec, label = "theme_surface_var")
+    val onBg by animateColorAsState(targetScheme.onBackground, animSpec, label = "theme_on_bg")
+    val onSurface by animateColorAsState(targetScheme.onSurface, animSpec, label = "theme_on_surface")
+
+    val colorScheme = targetScheme.copy(
+        background = bg,
+        surface = surface,
+        surfaceVariant = surfaceVariant,
+        onBackground = onBg,
+        onSurface = onSurface
+    )
 
     val view = LocalView.current
     if (!view.isInEditMode) {
@@ -104,9 +122,9 @@ fun StonksTheme(
             val window = (view.context as? Activity)?.window
             if (window != null) {
                 @Suppress("DEPRECATION")
-                window.statusBarColor = colorScheme.surface.toArgb()
+                window.statusBarColor = targetScheme.surface.toArgb()
                 @Suppress("DEPRECATION")
-                window.navigationBarColor = colorScheme.background.toArgb()
+                window.navigationBarColor = targetScheme.background.toArgb()
                 val controller = WindowCompat.getInsetsController(window, view)
                 controller.isAppearanceLightStatusBars = !darkTheme
                 controller.isAppearanceLightNavigationBars = !darkTheme

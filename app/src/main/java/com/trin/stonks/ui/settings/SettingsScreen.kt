@@ -1,9 +1,16 @@
 package com.trin.stonks.ui.settings
 
-import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -26,9 +33,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AttachMoney
+import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.CloudDone
-import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
@@ -36,8 +43,13 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -74,6 +86,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.trin.stonks.data.AccountingViewModel
+import com.trin.stonks.data.ReceiptStorageMode
+import com.trin.stonks.data.StorageMode
 import com.trin.stonks.data.Workspace
 import com.trin.stonks.ui.components.SectionHeader
 import com.trin.stonks.ui.components.StonksCard
@@ -81,8 +95,12 @@ import com.trin.stonks.ui.theme.StonksThemeTokens
 import com.trin.stonks.utils.AppPreferences
 import com.trin.stonks.utils.ConfigManager
 import com.trin.stonks.utils.CsvExportUtils
+import com.trin.stonks.utils.LocalReceiptStorage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SettingsScreen(
@@ -91,6 +109,7 @@ fun SettingsScreen(
     paymentTypes: List<String>,
     workspaces: List<Workspace>,
     currentWorkspaceName: String,
+    storageMode: StorageMode = StorageMode.CLOUD,
     projectId: String = "",
     isDarkTheme: Boolean,
     onThemeToggle: (Boolean) -> Unit,
@@ -98,12 +117,15 @@ fun SettingsScreen(
     onRememberWorkspaceToggle: (Boolean) -> Unit,
     currencySymbol: String,
     onCurrencySymbolChange: (String) -> Unit,
+    stockWarningsEnabled: Boolean,
+    onStockWarningsToggle: (Boolean) -> Unit,
     lowStockThreshold: Int,
     onLowStockThresholdChange: (Int) -> Unit,
     persistUpdateInventory: Boolean,
     onPersistUpdateInventoryToggle: (Boolean) -> Unit,
     defaultUpdateInventory: Boolean,
     onDefaultUpdateInventoryToggle: (Boolean) -> Unit,
+    onSwitchDatabase: () -> Unit,
     snackbarHostState: SnackbarHostState,
     scope: CoroutineScope
 ) {
@@ -111,6 +133,15 @@ fun SettingsScreen(
     val semanticColors = StonksThemeTokens.colors
     val transactions by viewModel.allTransactions.collectAsState()
     val inventoryStats by viewModel.inventoryStats.collectAsState()
+    val receiptStorageMode by viewModel.receiptStorageMode.collectAsState()
+
+    val receiptDir = remember(context) { LocalReceiptStorage.getReceiptDir(context) }
+    val localReceiptCount = remember(transactions, receiptStorageMode) {
+        LocalReceiptStorage.getStoredReceiptsCount(receiptDir)
+    }
+    val localReceiptSizeKb = remember(transactions, receiptStorageMode) {
+        LocalReceiptStorage.getStoredReceiptsSizeBytes(receiptDir) / 1024L
+    }
 
     var newProfileName by remember { mutableStateOf("") }
     var newPaymentTypeName by remember { mutableStateOf("") }
@@ -129,13 +160,49 @@ fun SettingsScreen(
     var showThresholdDialog by remember { mutableStateOf(false) }
     var thresholdInput by remember { mutableStateOf(lowStockThreshold.toString()) }
 
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        uri?.let { targetUri ->
+            val json = viewModel.exportLocalBackupJson()
+            if (json != null) {
+                try {
+                    context.contentResolver.openOutputStream(targetUri)?.bufferedWriter()?.use { it.write(json) }
+                    scope.launch { snackbarHostState.showSnackbar("Local database backup exported") }
+                } catch (e: Exception) {
+                    scope.launch { snackbarHostState.showSnackbar("Backup failed: ${e.message}") }
+                }
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        uri?.let { sourceUri ->
+            try {
+                val json = context.contentResolver.openInputStream(sourceUri)?.bufferedReader()?.use { it.readText() }
+                if (json != null) {
+                    val result = viewModel.importLocalBackupJson(json)
+                    result.onSuccess { count ->
+                        scope.launch { snackbarHostState.showSnackbar("Restored $count workspace(s) from backup") }
+                    }.onFailure { err ->
+                        scope.launch { snackbarHostState.showSnackbar("Restore failed: ${err.message}") }
+                    }
+                }
+            } catch (e: Exception) {
+                scope.launch { snackbarHostState.showSnackbar("Could not read backup file: ${e.message}") }
+            }
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 40.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         // Appearance & Workspace Preferences
-        item {
+        item(key = "section_appearance") {
             SectionHeader(
                 title = "Appearance & Workspace",
                 subtitle = "Customize theme, currency, and startup behavior"
@@ -157,7 +224,7 @@ fun SettingsScreen(
                 SettingsRow(
                     icon = Icons.Default.AttachMoney,
                     title = "Currency Symbol",
-                    subtitle = "Displayed across charts, transactions, and PDF invoices",
+                    subtitle = "Displayed across charts, tax reports, transactions, and PDFs",
                     trailing = {
                         FilledTonalButton(
                             onClick = {
@@ -189,13 +256,64 @@ fun SettingsScreen(
         }
 
         // Transaction & Stock Defaults
-        item {
+        item(key = "section_stock_defaults") {
             SectionHeader(
                 title = "Transaction & Stock Defaults",
-                subtitle = "Control stock sync persistence and alert thresholds"
+                subtitle = "Control stock sync persistence and out-of-stock alerts"
             )
             Spacer(modifier = Modifier.height(10.dp))
             StonksCard(modifier = Modifier.fillMaxWidth()) {
+                SettingsRow(
+                    icon = if (stockWarningsEnabled) Icons.Default.NotificationsActive else Icons.Default.NotificationsOff,
+                    iconTint = if (stockWarningsEnabled) semanticColors.warning else MaterialTheme.colorScheme.onSurfaceVariant,
+                    iconBg = if (stockWarningsEnabled) semanticColors.warningContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    title = "Out-of-Stock & Low-Stock Warnings",
+                    subtitle = if (stockWarningsEnabled) {
+                        "Showing stock alert banners and warning badges"
+                    } else {
+                        "Warnings hidden across dashboard and stock tracker"
+                    },
+                    trailing = {
+                        Switch(
+                            checked = stockWarningsEnabled,
+                            onCheckedChange = onStockWarningsToggle
+                        )
+                    }
+                )
+                AnimatedVisibility(
+                    visible = stockWarningsEnabled,
+                    enter = expandVertically(tween(240)) + fadeIn(tween(200)),
+                    exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
+                ) {
+                    Column {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                        )
+                        SettingsRow(
+                            icon = Icons.Default.Inventory2,
+                            iconTint = semanticColors.warning,
+                            iconBg = semanticColors.warningContainer,
+                            title = "Low Stock Alert Threshold",
+                            subtitle = "Warn on dashboard and stock tracker when qty ≤ $lowStockThreshold",
+                            trailing = {
+                                FilledTonalButton(
+                                    onClick = {
+                                        thresholdInput = lowStockThreshold.toString()
+                                        showThresholdDialog = true
+                                    },
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("≤ $lowStockThreshold", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        )
+                    }
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                )
                 SettingsRow(
                     icon = Icons.Default.Bookmark,
                     title = "Persist 'Update Inventory'",
@@ -211,7 +329,11 @@ fun SettingsScreen(
                         )
                     }
                 )
-                AnimatedVisibility(visible = persistUpdateInventory) {
+                AnimatedVisibility(
+                    visible = persistUpdateInventory,
+                    enter = expandVertically(tween(240)) + fadeIn(tween(200)),
+                    exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
+                ) {
                     Column {
                         HorizontalDivider(
                             modifier = Modifier.padding(horizontal = 16.dp),
@@ -234,25 +356,237 @@ fun SettingsScreen(
                         )
                     }
                 }
+            }
+        }
+
+        // Database & Receipt Storage Section
+        item(key = "section_database") {
+            SectionHeader(
+                title = "Database & Receipt Storage",
+                subtitle = "Manage offline/cloud storage and how receipt photos are saved"
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            StonksCard(modifier = Modifier.fillMaxWidth()) {
+                SettingsRow(
+                    icon = if (storageMode == StorageMode.LOCAL) Icons.Default.PhoneAndroid else Icons.Default.CloudDone,
+                    iconTint = semanticColors.profit,
+                    iconBg = semanticColors.profitContainer,
+                    title = if (storageMode == StorageMode.LOCAL) "Local Device Database" else "Firebase Cloud Database",
+                    subtitle = if (storageMode == StorageMode.LOCAL) {
+                        "${workspaces.size} workspace(s) stored privately offline"
+                    } else {
+                        projectId.ifBlank { "Connected to Firestore" }
+                    },
+                    trailing = {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = semanticColors.profitContainer
+                        ) {
+                            Text(
+                                text = if (storageMode == StorageMode.LOCAL) "Offline" else "Connected",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = semanticColors.profit,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                )
+
                 HorizontalDivider(
                     modifier = Modifier.padding(horizontal = 16.dp),
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
                 )
+
+                if (storageMode == StorageMode.LOCAL) {
+                    SettingsRow(
+                        icon = Icons.Default.Image,
+                        title = "Local Receipt Photos",
+                        subtitle = "$localReceiptCount receipt photo(s) stored on device (${localReceiptSizeKb} KB)",
+                        trailing = {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                            ) {
+                                Text(
+                                    text = "On Device",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                    )
+                    SettingsRow(
+                        icon = Icons.Default.Backup,
+                        title = "Backup Local Database",
+                        subtitle = "Export all local workspaces to a JSON backup file",
+                        trailing = {
+                            OutlinedButton(
+                                shape = RoundedCornerShape(10.dp),
+                                onClick = {
+                                    val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                    exportBackupLauncher.launch("stonks_backup_$stamp.json")
+                                }
+                            ) {
+                                Text("Export")
+                            }
+                        }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                    )
+                    SettingsRow(
+                        icon = Icons.Default.Restore,
+                        title = "Restore Local Backup",
+                        subtitle = "Import workspaces from a previously exported JSON file",
+                        trailing = {
+                            OutlinedButton(
+                                shape = RoundedCornerShape(10.dp),
+                                onClick = { importBackupLauncher.launch("application/json") }
+                            ) {
+                                Text("Import")
+                            }
+                        }
+                    )
+                } else {
+                    // Cloud DB Receipt Storage Mode Choice
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Image,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Receipt Photo Handling",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = if (receiptStorageMode == ReceiptStorageMode.LOCAL) {
+                                        "Saving receipts locally ($localReceiptCount stored • ${localReceiptSizeKb} KB)"
+                                    } else if (imgbbConfigured) {
+                                        "Uploading receipts to ImgBB Cloud"
+                                    } else {
+                                        "ImgBB selected — add an API key below"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                ReceiptStorageMode.LOCAL to "Local Device",
+                                ReceiptStorageMode.IMGBB to "ImgBB Cloud"
+                            ).forEach { (mode, label) ->
+                                val selected = receiptStorageMode == mode
+                                Surface(
+                                    onClick = {
+                                        ConfigManager.setReceiptStorageMode(context, mode)
+                                        viewModel.updateReceiptStorageMode(mode)
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("Receipt storage set to $label")
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                    border = BorderStroke(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                    )
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(vertical = 9.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(visible = receiptStorageMode == ReceiptStorageMode.IMGBB) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (imgbbConfigured) "ImgBB API key configured" else "No ImgBB API key set yet",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                FilledTonalButton(
+                                    onClick = {
+                                        imgbbInput = ConfigManager.getImgbbKey(context) ?: ""
+                                        showImgbbDialog = true
+                                    },
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text(if (imgbbConfigured) "Edit Key" else "Add Key")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                )
+
                 SettingsRow(
-                    icon = Icons.Default.NotificationsActive,
-                    iconTint = semanticColors.warning,
-                    iconBg = semanticColors.warningContainer,
-                    title = "Low Stock Alert Threshold",
-                    subtitle = "Warn on dashboard and stock tracker when qty ≤ $lowStockThreshold",
+                    icon = Icons.Default.SwapHoriz,
+                    iconTint = semanticColors.expense,
+                    iconBg = semanticColors.expenseContainer,
+                    title = "Switch Database",
+                    subtitle = if (storageMode == StorageMode.LOCAL) {
+                        "Switch to Firebase Cloud (local data stays safe on device)"
+                    } else {
+                        "Switch to Local Storage or another Firebase project"
+                    },
+                    titleColor = semanticColors.expense,
                     trailing = {
-                        FilledTonalButton(
-                            onClick = {
-                                thresholdInput = lowStockThreshold.toString()
-                                showThresholdDialog = true
-                            },
+                        OutlinedButton(
+                            onClick = { showDisconnectDialog = true },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = semanticColors.expense),
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Text("≤ $lowStockThreshold", fontWeight = FontWeight.Bold)
+                            Text("Switch")
                         }
                     }
                 )
@@ -260,7 +594,7 @@ fun SettingsScreen(
         }
 
         // Exports Section
-        item {
+        item(key = "section_exports") {
             SectionHeader(
                 title = "Data Exports",
                 subtitle = "Download CSV spreadsheets for accounting and backups"
@@ -328,89 +662,15 @@ fun SettingsScreen(
             }
         }
 
-        // Cloud & Integrations
-        item {
-            SectionHeader(
-                title = "Cloud & Integrations",
-                subtitle = "Database connection and receipt photo storage"
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            StonksCard(modifier = Modifier.fillMaxWidth()) {
-                if (projectId.isNotBlank()) {
-                    SettingsRow(
-                        icon = Icons.Default.CloudDone,
-                        iconTint = semanticColors.profit,
-                        iconBg = semanticColors.profitContainer,
-                        title = "Firebase Project",
-                        subtitle = projectId,
-                        trailing = {
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = semanticColors.profitContainer
-                            ) {
-                                Text(
-                                    text = "Connected",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = semanticColors.profit,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-                    )
-                    HorizontalDivider(
-                        modifier = Modifier.padding(horizontal = 16.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                    )
-                }
-
-                SettingsRow(
-                    icon = Icons.Default.Image,
-                    title = "ImgBB Receipt Uploads",
-                    subtitle = if (imgbbConfigured) "API key configured" else "Not set • optional for receipt photos",
-                    trailing = {
-                        FilledTonalButton(
-                            onClick = {
-                                imgbbInput = ConfigManager.getImgbbKey(context) ?: ""
-                                showImgbbDialog = true
-                            },
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text(if (imgbbConfigured) "Edit" else "Add Key")
-                        }
-                    }
-                )
-
-                HorizontalDivider(
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                )
-
-                SettingsRow(
-                    icon = Icons.Default.CloudOff,
-                    iconTint = semanticColors.expense,
-                    iconBg = semanticColors.expenseContainer,
-                    title = "Disconnect Database",
-                    subtitle = "Clear credentials and switch Firebase project",
-                    titleColor = semanticColors.expense,
-                    trailing = {
-                        OutlinedButton(
-                            onClick = { showDisconnectDialog = true },
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = semanticColors.expense),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text("Disconnect")
-                        }
-                    }
-                )
-            }
-        }
-
         // Users section
-        item {
+        item(key = "section_users_header") {
             SectionHeader(
                 title = "Team & Users",
-                subtitle = "Assign who recorded each sale or expense"
+                subtitle = if (profiles.size <= 1) {
+                    "At least 1 user must remain active in this workspace"
+                } else {
+                    "Assign who recorded each sale or expense"
+                }
             )
             Spacer(modifier = Modifier.height(10.dp))
             StonksCard(modifier = Modifier.fillMaxWidth()) {
@@ -444,7 +704,12 @@ fun SettingsScreen(
             }
         }
         items(profiles, key = { "profile_$it" }) { profile ->
-            StonksCard(modifier = Modifier.fillMaxWidth()) {
+            val isLastProfile = profiles.size <= 1
+            StonksCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateItem()
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -466,33 +731,62 @@ fun SettingsScreen(
                         )
                     }
                     Spacer(modifier = Modifier.width(12.dp))
-                    Text(
-                        text = profile,
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    IconButton(onClick = { profileToDelete = profile }) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = "Delete",
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(20.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = profile,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        if (isLastProfile) {
+                            Text(
+                                text = "Default user • add another before removing",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    if (isLastProfile) {
+                        IconButton(
+                            onClick = {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("At least 1 user is required. Add another user first.")
+                                }
+                            }
+                        ) {
+                            Icon(
+                                Icons.Default.Lock,
+                                contentDescription = "Cannot delete sole user",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    } else {
+                        IconButton(onClick = { profileToDelete = profile }) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = "Delete",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
         }
 
         // Payment types section
-        item {
+        item(key = "section_payments_header") {
             Spacer(modifier = Modifier.height(4.dp))
             SectionHeader(
                 title = "Payment Methods",
-                subtitle = "Available payment options when recording transactions"
+                subtitle = if (paymentTypes.size <= 1) {
+                    "At least 1 payment method must remain active in this workspace"
+                } else {
+                    "Available payment options when recording transactions"
+                }
             )
             Spacer(modifier = Modifier.height(10.dp))
             StonksCard(modifier = Modifier.fillMaxWidth()) {
@@ -526,7 +820,12 @@ fun SettingsScreen(
             }
         }
         items(paymentTypes, key = { "payment_$it" }) { pType ->
-            StonksCard(modifier = Modifier.fillMaxWidth()) {
+            val isLastPayment = paymentTypes.size <= 1
+            StonksCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateItem()
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -548,22 +847,47 @@ fun SettingsScreen(
                         )
                     }
                     Spacer(modifier = Modifier.width(12.dp))
-                    Text(
-                        text = pType,
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    IconButton(onClick = { paymentTypeToDelete = pType }) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = "Delete",
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(20.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = pType,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        if (isLastPayment) {
+                            Text(
+                                text = "Default method • add another before removing",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    if (isLastPayment) {
+                        IconButton(
+                            onClick = {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("At least 1 payment method is required. Add another first.")
+                                }
+                            }
+                        ) {
+                            Icon(
+                                Icons.Default.Lock,
+                                contentDescription = "Cannot delete sole payment method",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    } else {
+                        IconButton(onClick = { paymentTypeToDelete = pType }) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = "Delete",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -700,7 +1024,7 @@ fun SettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Used to upload receipt photos attached to your transactions. Leave blank to disable photo uploads.",
+                        text = "Used to upload receipt photos to the cloud when ImgBB mode is selected.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -754,22 +1078,26 @@ fun SettingsScreen(
             onDismissRequest = { showDisconnectDialog = false },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(20.dp),
-            title = { Text("Disconnect from Database", fontWeight = FontWeight.Bold) },
-            text = { Text("Are you sure you want to clear your saved Firebase and ImgBB credentials? You will need to re-upload google-services.json to reconnect.") },
+            title = { Text("Switch Database", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    if (storageMode == StorageMode.LOCAL) {
+                        "Return to the setup screen to switch to Firebase Cloud? Your local workspaces and receipts will remain safely stored on this device."
+                    } else {
+                        "Clear your saved Firebase connection and return to the setup screen to pick Local Storage or another Firebase project?"
+                    }
+                )
+            },
             confirmButton = {
                 Button(
                     onClick = {
                         showDisconnectDialog = false
-                        ConfigManager.clearConfig(context)
-                        val intent = context.packageManager.getLaunchIntentForPackage(context.packageName)
-                        intent?.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
-                        context.startActivity(intent)
-                        (context as? Activity)?.finish()
+                        onSwitchDatabase()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text("Disconnect")
+                    Text("Switch Database")
                 }
             },
             dismissButton = {
@@ -788,8 +1116,12 @@ fun SettingsScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.deleteProfile(profileToDelete!!)
-                        scope.launch { snackbarHostState.showSnackbar("User deleted") }
+                        val deleted = viewModel.deleteProfile(profileToDelete!!)
+                        scope.launch {
+                            snackbarHostState.showSnackbar(
+                                if (deleted) "User deleted" else "Cannot delete the last remaining user"
+                            )
+                        }
                         profileToDelete = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
@@ -814,8 +1146,12 @@ fun SettingsScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.deletePaymentType(paymentTypeToDelete!!)
-                        scope.launch { snackbarHostState.showSnackbar("Payment method deleted") }
+                        val deleted = viewModel.deletePaymentType(paymentTypeToDelete!!)
+                        scope.launch {
+                            snackbarHostState.showSnackbar(
+                                if (deleted) "Payment method deleted" else "Cannot delete the last remaining payment method"
+                            )
+                        }
                         paymentTypeToDelete = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),

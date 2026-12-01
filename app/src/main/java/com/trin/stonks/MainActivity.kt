@@ -6,11 +6,15 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -32,12 +36,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Calculate
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Inventory
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Receipt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -51,6 +58,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.Scaffold
@@ -65,6 +75,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,6 +84,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -83,6 +96,8 @@ import com.trin.stonks.data.AccountingViewModel
 import com.trin.stonks.data.AccountingViewModelFactory
 import com.trin.stonks.data.CloudInvoice
 import com.trin.stonks.data.CloudRepository
+import com.trin.stonks.data.LocalRepository
+import com.trin.stonks.data.StorageMode
 import com.trin.stonks.data.Transaction
 import com.trin.stonks.ui.calculator.CalculatorScreen
 import com.trin.stonks.ui.components.StonksSplashScreen
@@ -91,6 +106,7 @@ import com.trin.stonks.ui.inventory.InventoryScreen
 import com.trin.stonks.ui.invoice.EditInvoiceScreen
 import com.trin.stonks.ui.invoice.InvoiceMakerScreen
 import com.trin.stonks.ui.settings.SettingsScreen
+import com.trin.stonks.ui.tax.TaxCalculatorScreen
 import com.trin.stonks.ui.theme.StonksTheme
 import com.trin.stonks.ui.transactions.MultiItemTransactionDialog
 import com.trin.stonks.ui.transactions.TransactionHistoryScreen
@@ -99,17 +115,27 @@ import com.trin.stonks.ui.workspace.WorkspaceSelectionScreen
 import com.trin.stonks.utils.AppPreferences
 import com.trin.stonks.utils.ConfigManager
 import com.trin.stonks.utils.FirebaseInitializer
+import com.trin.stonks.utils.LocalReceiptStorage
 import com.trin.stonks.utils.StonksAppSettings
 import kotlinx.coroutines.launch
 
-enum class StonksScreen(val title: String, val icon: ImageVector) {
-    Dashboard("Dashboard", Icons.Default.Dashboard),
-    History("Transactions", Icons.AutoMirrored.Filled.List),
-    Inventory("Stock Tracker", Icons.Default.Inventory),
-    Invoice("Invoice", Icons.Default.Receipt),
-    Calculator("Calculator", Icons.Default.Calculate),
-    Settings("Settings", Icons.Default.Settings)
+enum class StonksScreen(val title: String, val shortLabel: String, val icon: ImageVector) {
+    Dashboard("Dashboard", "Home", Icons.Default.Dashboard),
+    History("Transactions", "Ledger", Icons.AutoMirrored.Filled.List),
+    Inventory("Stock Tracker", "Stock", Icons.Default.Inventory),
+    Tax("Income Tax", "Tax", Icons.Default.AccountBalance),
+    Invoice("Invoice", "Invoice", Icons.Default.Receipt),
+    Calculator("Calculator", "Calc", Icons.Default.Calculate),
+    Settings("Settings", "Settings", Icons.Default.Settings)
 }
+
+private val BOTTOM_NAV_SCREENS = listOf(
+    StonksScreen.Dashboard,
+    StonksScreen.History,
+    StonksScreen.Inventory,
+    StonksScreen.Tax,
+    StonksScreen.Invoice
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -121,6 +147,8 @@ class MainActivity : ComponentActivity() {
             var settings by remember { mutableStateOf(AppPreferences.loadSettings(prefs)) }
             var isConfigured by remember { mutableStateOf(ConfigManager.hasConfig(this)) }
             var workspaceSelected by remember { mutableStateOf(false) }
+            var pendingAutoWorkspaceId by remember { mutableStateOf<String?>(null) }
+            var sessionNonce by remember { mutableIntStateOf(0) }
 
             StonksTheme(
                 darkTheme = settings.isDarkTheme,
@@ -132,28 +160,71 @@ class MainActivity : ComponentActivity() {
                     } else {
                         AnimatedContent(
                             targetState = isConfigured,
-                            transitionSpec = { fadeIn(tween(450)) togetherWith fadeOut(tween(350)) },
+                            transitionSpec = {
+                                (fadeIn(tween(380, easing = FastOutSlowInEasing)) + scaleIn(initialScale = 0.98f, animationSpec = tween(380)))
+                                    .togetherWith(fadeOut(tween(240)))
+                            },
                             label = "app_flow"
                         ) { configured ->
                             if (!configured) {
                                 SetupScreen(
-                                    onSetupComplete = { isConfigured = true },
+                                    onSetupComplete = { autoWsId ->
+                                        pendingAutoWorkspaceId = autoWsId
+                                        sessionNonce++
+                                        isConfigured = true
+                                    },
                                     onError = { android.util.Log.e("SetupError", it) }
                                 )
                             } else {
-                                val config = remember(configured) { ConfigManager.getConfig(this@MainActivity) }
-                                val imgbbKey = remember(configured) { ConfigManager.getImgbbKey(this@MainActivity) ?: "" }
+                                val storageMode = remember(configured, sessionNonce) {
+                                    ConfigManager.getStorageMode(this@MainActivity)
+                                }
+                                val config = remember(configured, sessionNonce) {
+                                    if (storageMode == StorageMode.CLOUD) ConfigManager.getConfig(this@MainActivity) else null
+                                }
+                                val imgbbKey = remember(configured, sessionNonce) {
+                                    ConfigManager.getImgbbKey(this@MainActivity) ?: ""
+                                }
+                                val receiptMode = remember(configured, sessionNonce) {
+                                    ConfigManager.getReceiptStorageMode(this@MainActivity)
+                                }
 
-                                if (config != null) {
-                                    val viewModel = remember(config) {
-                                        val firestore = FirebaseInitializer.initializeFirebase(this@MainActivity, config)
-                                        val repository = CloudRepository(firestore, imgbbKey)
-                                        val factory = AccountingViewModelFactory(repository)
-                                        ViewModelProvider(this@MainActivity, factory)[AccountingViewModel::class.java]
+                                val canBuildRepo = storageMode == StorageMode.LOCAL || config != null
+                                if (canBuildRepo) {
+                                    val projectId = config?.projectId ?: ""
+                                    val viewModel = remember(storageMode, config, sessionNonce) {
+                                        val repo = if (storageMode == StorageMode.LOCAL) {
+                                            LocalRepository.create(this@MainActivity)
+                                        } else {
+                                            val firestore = FirebaseInitializer.initializeFirebase(this@MainActivity, config!!)
+                                            CloudRepository(
+                                                db = firestore,
+                                                imgbbKey = imgbbKey,
+                                                receiptStorageMode = receiptMode,
+                                                localReceiptDir = LocalReceiptStorage.getReceiptDir(this@MainActivity)
+                                            )
+                                        }
+                                        val factory = AccountingViewModelFactory(repo)
+                                        val key = "vm_${storageMode.name}_${projectId}_$sessionNonce"
+                                        ViewModelProvider(this@MainActivity, factory)[key, AccountingViewModel::class.java]
                                     }
+
                                     val workspaces by viewModel.workspaces.collectAsState()
-                                    var hasAttemptedAutoRestore by remember { mutableStateOf(false) }
-                                    val savedWorkspaceId = remember { prefs.getString(AppPreferences.KEY_WORKSPACE_ID, null) }
+                                    var hasAttemptedAutoRestore by remember(sessionNonce) { mutableStateOf(false) }
+                                    val savedWorkspaceId = remember(sessionNonce) {
+                                        prefs.getString(AppPreferences.KEY_WORKSPACE_ID, null)
+                                    }
+
+                                    LaunchedEffect(pendingAutoWorkspaceId) {
+                                        val autoId = pendingAutoWorkspaceId
+                                        if (autoId != null) {
+                                            viewModel.setWorkspace(autoId)
+                                            prefs.edit().putString(AppPreferences.KEY_WORKSPACE_ID, autoId).apply()
+                                            workspaceSelected = true
+                                            hasAttemptedAutoRestore = true
+                                            pendingAutoWorkspaceId = null
+                                        }
+                                    }
 
                                     LaunchedEffect(workspaces, settings.rememberWorkspace, hasAttemptedAutoRestore) {
                                         if (!hasAttemptedAutoRestore && settings.rememberWorkspace && savedWorkspaceId != null && workspaces.isNotEmpty()) {
@@ -165,9 +236,21 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
 
+                                    fun switchDatabase() {
+                                        ConfigManager.clearConfig(this@MainActivity)
+                                        prefs.edit().remove(AppPreferences.KEY_WORKSPACE_ID).apply()
+                                        workspaceSelected = false
+                                        pendingAutoWorkspaceId = null
+                                        isConfigured = false
+                                    }
+
                                     AnimatedContent(
                                         targetState = workspaceSelected,
-                                        transitionSpec = { fadeIn(tween(400)) togetherWith fadeOut(tween(300)) },
+                                        transitionSpec = {
+                                            (fadeIn(tween(340, easing = FastOutSlowInEasing)) +
+                                                scaleIn(initialScale = 0.98f, animationSpec = tween(340)))
+                                                .togetherWith(fadeOut(tween(220)))
+                                        },
                                         label = "workspace_transition"
                                     ) { selected ->
                                         if (!selected) {
@@ -178,28 +261,28 @@ class MainActivity : ComponentActivity() {
                                                     prefs.edit().putString(AppPreferences.KEY_WORKSPACE_ID, id).apply()
                                                     workspaceSelected = true
                                                 },
-                                                onWorkspaceCreated = { id ->
+                                                onWorkspaceCreated = { id, defaultUser, defaultPayment ->
+                                                    AppPreferences.setLastProfile(prefs, defaultUser)
+                                                    AppPreferences.setLastPaymentType(prefs, defaultPayment)
                                                     viewModel.setWorkspace(id)
                                                     prefs.edit().putString(AppPreferences.KEY_WORKSPACE_ID, id).apply()
                                                     workspaceSelected = true
                                                 },
                                                 viewModel = viewModel,
-                                                projectId = config.projectId,
-                                                onDisconnectDatabase = {
-                                                    ConfigManager.clearConfig(this@MainActivity)
-                                                    prefs.edit().remove(AppPreferences.KEY_WORKSPACE_ID).apply()
-                                                    workspaceSelected = false
-                                                    isConfigured = false
-                                                }
+                                                storageMode = storageMode,
+                                                projectId = projectId,
+                                                onDisconnectDatabase = { switchDatabase() }
                                             )
                                         } else {
                                             MainNavigationShell(
                                                 viewModel = viewModel,
                                                 prefs = prefs,
-                                                projectId = config.projectId,
+                                                storageMode = storageMode,
+                                                projectId = projectId,
                                                 settings = settings,
                                                 onSettingsChange = { settings = it },
-                                                onExitToWorkspaceSelection = { workspaceSelected = false }
+                                                onExitToWorkspaceSelection = { workspaceSelected = false },
+                                                onSwitchDatabase = { switchDatabase() }
                                             )
                                         }
                                     }
@@ -221,13 +304,16 @@ class MainActivity : ComponentActivity() {
 fun MainNavigationShell(
     viewModel: AccountingViewModel,
     prefs: SharedPreferences,
+    storageMode: StorageMode,
     projectId: String,
     settings: StonksAppSettings,
     onSettingsChange: (StonksAppSettings) -> Unit,
-    onExitToWorkspaceSelection: () -> Unit
+    onExitToWorkspaceSelection: () -> Unit,
+    onSwitchDatabase: () -> Unit
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
     val snackbarHostState = remember { SnackbarHostState() }
     var currentScreen by remember { mutableStateOf(StonksScreen.Dashboard) }
     var showAddDialog by remember { mutableStateOf(false) }
@@ -239,6 +325,7 @@ fun MainNavigationShell(
     val paymentTypes by viewModel.paymentTypes.collectAsState()
     val workspaces by viewModel.workspaces.collectAsState()
     val currentWorkspaceId by viewModel.currentWorkspaceId.collectAsState()
+    val receiptStorageMode by viewModel.receiptStorageMode.collectAsState()
 
     val currentWorkspaceName = workspaces.find { it.id == currentWorkspaceId }?.name ?: "Default"
 
@@ -298,11 +385,22 @@ fun MainNavigationShell(
                                 letterSpacing = 1.sp,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                            Text(
-                                text = "Business & Stock Tracker",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (storageMode == StorageMode.LOCAL) Icons.Default.PhoneAndroid else Icons.Default.Cloud,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = if (storageMode == StorageMode.LOCAL) "Offline Local DB" else "Cloud Synced",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
 
@@ -338,6 +436,7 @@ fun MainNavigationShell(
                                     )
                                 },
                                 onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     currentScreen = screen
                                     scope.launch { drawerState.close() }
                                 },
@@ -435,13 +534,19 @@ fun MainNavigationShell(
                     Column {
                         TopAppBar(
                             title = {
-                                Text(
-                                    text = currentScreen.title,
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                AnimatedContent(
+                                    targetState = currentScreen.title,
+                                    transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(140)) },
+                                    label = "topbar_title"
+                                ) { title ->
+                                    Text(
+                                        text = title,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             },
                             navigationIcon = {
                                 IconButton(onClick = { scope.launch { drawerState.open() } }) {
@@ -453,14 +558,14 @@ fun MainNavigationShell(
                                     onClick = onExitToWorkspaceSelection,
                                     shape = RoundedCornerShape(50),
                                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
-                                    modifier = Modifier.padding(end = 12.dp)
+                                    modifier = Modifier.padding(end = 6.dp)
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Folder,
+                                            imageVector = if (storageMode == StorageMode.LOCAL) Icons.Default.PhoneAndroid else Icons.Default.Folder,
                                             contentDescription = "Active Workspace",
                                             tint = MaterialTheme.colorScheme.primary,
                                             modifier = Modifier.size(14.dp)
@@ -475,6 +580,19 @@ fun MainNavigationShell(
                                         )
                                     }
                                 }
+                                IconButton(
+                                    onClick = { currentScreen = StonksScreen.Settings }
+                                ) {
+                                    Icon(
+                                        Icons.Default.Settings,
+                                        contentDescription = "Settings",
+                                        tint = if (currentScreen == StonksScreen.Settings) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
                             },
                             colors = TopAppBarDefaults.topAppBarColors(
                                 containerColor = MaterialTheme.colorScheme.surface
@@ -485,10 +603,67 @@ fun MainNavigationShell(
                         )
                     }
                 },
+                bottomBar = {
+                    if (editTargetInvoice == null) {
+                        Column {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                            )
+                            NavigationBar(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                tonalElevation = 0.dp
+                            ) {
+                                BOTTOM_NAV_SCREENS.forEach { screen ->
+                                    val selected = currentScreen == screen
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = {
+                                            if (!selected) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                currentScreen = screen
+                                            }
+                                        },
+                                        icon = {
+                                            Icon(
+                                                imageVector = screen.icon,
+                                                contentDescription = screen.title,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                text = screen.shortLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 1
+                                            )
+                                        },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = MaterialTheme.colorScheme.primary,
+                                            selectedTextColor = MaterialTheme.colorScheme.primary,
+                                            indicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
                 floatingActionButton = {
-                    if (editTargetInvoice == null && (currentScreen == StonksScreen.Dashboard || currentScreen == StonksScreen.History)) {
+                    val showFab = editTargetInvoice == null &&
+                        (currentScreen == StonksScreen.Dashboard || currentScreen == StonksScreen.History)
+                    AnimatedVisibility(
+                        visible = showFab,
+                        enter = scaleIn(tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(180)),
+                        exit = scaleOut(tween(160)) + fadeOut(tween(140))
+                    ) {
                         ExtendedFloatingActionButton(
-                            onClick = { openNewTransaction() },
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                openNewTransaction()
+                            },
                             icon = { Icon(Icons.Default.Add, contentDescription = "Add Transaction") },
                             text = { Text("Add Transaction", fontWeight = FontWeight.SemiBold) },
                             containerColor = MaterialTheme.colorScheme.primary,
@@ -521,9 +696,14 @@ fun MainNavigationShell(
                         AnimatedContent(
                             targetState = currentScreen,
                             transitionSpec = {
-                                (fadeIn(animationSpec = tween(250, easing = LinearOutSlowInEasing)) +
-                                    scaleIn(initialScale = 0.97f, animationSpec = tween(250, easing = LinearOutSlowInEasing)))
-                                    .togetherWith(fadeOut(animationSpec = tween(160)))
+                                val movingForward = targetState.ordinal >= initialState.ordinal
+                                val slideOffset = if (movingForward) 36 else -36
+                                (fadeIn(animationSpec = tween(240, easing = FastOutSlowInEasing)) +
+                                    slideInHorizontally(animationSpec = tween(240, easing = FastOutSlowInEasing)) { slideOffset })
+                                    .togetherWith(
+                                        fadeOut(animationSpec = tween(160)) +
+                                            slideOutHorizontally(animationSpec = tween(160)) { -slideOffset / 2 }
+                                    )
                             },
                             label = "screen_transition"
                         ) { targetScreen ->
@@ -531,9 +711,11 @@ fun MainNavigationShell(
                                 StonksScreen.Dashboard -> CleanDashboard(
                                     viewModel = viewModel,
                                     lowStockThreshold = settings.lowStockThreshold,
+                                    stockWarningsEnabled = settings.stockWarningsEnabled,
                                     onNavigateToHistory = { currentScreen = StonksScreen.History },
                                     onNavigateToInventory = { currentScreen = StonksScreen.Inventory },
                                     onNavigateToInvoice = { currentScreen = StonksScreen.Invoice },
+                                    onNavigateToTax = { currentScreen = StonksScreen.Tax },
                                     onAddSale = { openNewTransaction(TransactionPrefill(isSale = true)) },
                                     onAddExpense = { openNewTransaction(TransactionPrefill(isSale = false)) },
                                     onAddTransaction = { openNewTransaction() }
@@ -543,6 +725,7 @@ fun MainNavigationShell(
                                     viewModel = viewModel,
                                     currentWorkspaceName = currentWorkspaceName,
                                     lowStockThreshold = settings.lowStockThreshold,
+                                    stockWarningsEnabled = settings.stockWarningsEnabled,
                                     snackbarHostState = snackbarHostState,
                                     scope = scope
                                 )
@@ -573,6 +756,13 @@ fun MainNavigationShell(
                                         prefillForInvoice = txs
                                         currentScreen = StonksScreen.Invoice
                                     }
+                                )
+
+                                StonksScreen.Tax -> TaxCalculatorScreen(
+                                    viewModel = viewModel,
+                                    currentWorkspaceName = currentWorkspaceName,
+                                    snackbarHostState = snackbarHostState,
+                                    scope = scope
                                 )
 
                                 StonksScreen.Invoice -> InvoiceMakerScreen(
@@ -607,6 +797,7 @@ fun MainNavigationShell(
                                     paymentTypes = paymentTypes,
                                     workspaces = workspaces,
                                     currentWorkspaceName = currentWorkspaceName,
+                                    storageMode = storageMode,
                                     projectId = projectId,
                                     isDarkTheme = settings.isDarkTheme,
                                     onThemeToggle = { enabled ->
@@ -623,6 +814,11 @@ fun MainNavigationShell(
                                         val clean = AppPreferences.setCurrencySymbol(prefs, raw)
                                         onSettingsChange(settings.copy(currencySymbol = clean))
                                     },
+                                    stockWarningsEnabled = settings.stockWarningsEnabled,
+                                    onStockWarningsToggle = { enabled ->
+                                        AppPreferences.setStockWarningsEnabled(prefs, enabled)
+                                        onSettingsChange(settings.copy(stockWarningsEnabled = enabled))
+                                    },
                                     lowStockThreshold = settings.lowStockThreshold,
                                     onLowStockThresholdChange = { raw ->
                                         val clean = AppPreferences.setLowStockThreshold(prefs, raw)
@@ -638,6 +834,7 @@ fun MainNavigationShell(
                                         AppPreferences.setDefaultUpdateInventory(prefs, enabled)
                                         onSettingsChange(settings.copy(defaultUpdateInventory = enabled))
                                     },
+                                    onSwitchDatabase = onSwitchDatabase,
                                     snackbarHostState = snackbarHostState,
                                     scope = scope
                                 )
@@ -654,7 +851,8 @@ fun MainNavigationShell(
             profiles = profiles,
             paymentTypes = paymentTypes,
             inventoryList = inventoryList,
-            hasImgbbKey = viewModel.hasImgbbKey(),
+            hasReceiptSupport = viewModel.hasReceiptSupport(),
+            receiptStorageMode = receiptStorageMode,
             persistUpdateInventory = settings.persistUpdateInventory,
             defaultUpdateInventory = settings.defaultUpdateInventory,
             onPersistUpdateInventoryChanged = { persist, currentValue ->

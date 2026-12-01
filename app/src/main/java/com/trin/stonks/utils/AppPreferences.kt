@@ -7,6 +7,7 @@ data class StonksAppSettings(
     val rememberWorkspace: Boolean = true,
     val currencySymbol: String = "RM",
     val lowStockThreshold: Int = 5,
+    val stockWarningsEnabled: Boolean = true,
     val persistUpdateInventory: Boolean = false,
     val defaultUpdateInventory: Boolean = false
 )
@@ -19,6 +20,7 @@ object AppPreferences {
     const val KEY_WORKSPACE_ID = "workspace_id"
     const val KEY_CURRENCY_SYMBOL = "currency_symbol"
     const val KEY_LOW_STOCK_THRESHOLD = "low_stock_threshold"
+    const val KEY_STOCK_WARNINGS_ENABLED = "stock_warnings_enabled"
     const val KEY_PERSIST_UPDATE_INVENTORY = "persist_update_inventory"
     const val KEY_DEFAULT_UPDATE_INVENTORY = "default_update_inventory"
     const val KEY_LAST_PROFILE = "last_profile"
@@ -32,6 +34,7 @@ object AppPreferences {
             rememberWorkspace = prefs.getBoolean(KEY_REMEMBER_WORKSPACE, true),
             currencySymbol = sanitizeCurrencySymbol(prefs.getString(KEY_CURRENCY_SYMBOL, "RM")),
             lowStockThreshold = sanitizeLowStockThreshold(prefs.getInt(KEY_LOW_STOCK_THRESHOLD, 5)),
+            stockWarningsEnabled = prefs.getBoolean(KEY_STOCK_WARNINGS_ENABLED, true),
             persistUpdateInventory = prefs.getBoolean(KEY_PERSIST_UPDATE_INVENTORY, false),
             defaultUpdateInventory = prefs.getBoolean(KEY_DEFAULT_UPDATE_INVENTORY, false)
         )
@@ -71,6 +74,10 @@ object AppPreferences {
         val clean = sanitizeLowStockThreshold(threshold)
         prefs.edit().putInt(KEY_LOW_STOCK_THRESHOLD, clean).apply()
         return clean
+    }
+
+    fun setStockWarningsEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_STOCK_WARNINGS_ENABLED, enabled).apply()
     }
 
     fun setPersistUpdateInventory(prefs: SharedPreferences, persist: Boolean, currentValue: Boolean? = null) {

@@ -43,7 +43,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,6 +70,7 @@ fun CalculatorScreen(
     var isNewOperand by remember { mutableStateOf(true) }
     val history = remember { mutableStateListOf<CalcHistoryEntry>() }
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val semanticColors = StonksThemeTokens.colors
 
     fun pushHistory(expression: String, result: String) {
@@ -370,7 +373,10 @@ fun CalculatorScreen(
                         val isUtil = btn in listOf("⌫", "%")
 
                         Button(
-                            onClick = { onAction(btn) },
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onAction(btn)
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .height(62.dp),

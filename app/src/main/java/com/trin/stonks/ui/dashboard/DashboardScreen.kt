@@ -1,10 +1,17 @@
 package com.trin.stonks.ui.dashboard
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -34,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.automirrored.filled.TrendingDown
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
+import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.PieChart
@@ -69,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.trin.stonks.data.AccountingViewModel
 import com.trin.stonks.data.ChartPeriod
+import com.trin.stonks.ui.components.AnimatedCurrencyText
 import com.trin.stonks.ui.components.EmptyStateCard
 import com.trin.stonks.ui.components.SectionHeader
 import com.trin.stonks.ui.components.StonksCard
@@ -83,9 +92,11 @@ import kotlin.math.abs
 fun CleanDashboard(
     viewModel: AccountingViewModel,
     lowStockThreshold: Int = 5,
+    stockWarningsEnabled: Boolean = true,
     onNavigateToHistory: () -> Unit,
     onNavigateToInventory: () -> Unit = {},
     onNavigateToInvoice: () -> Unit = {},
+    onNavigateToTax: () -> Unit = {},
     onAddSale: () -> Unit = {},
     onAddExpense: () -> Unit = {},
     onAddTransaction: () -> Unit = {}
@@ -101,15 +112,18 @@ fun CleanDashboard(
     var selectedPeriod by remember { mutableStateOf(ChartPeriod.WEEK) }
     var chartType by remember { mutableStateOf("DONUT") }
 
-    val recent = allTransactions.sortedByDescending { it.timestamp }.take(4)
-    val groupedRecent = remember(recent) { CalculationUtils.groupTransactions(recent) }
+    val groupedRecent = remember(allTransactions) {
+        val recent = allTransactions.sortedByDescending { it.timestamp }.take(4)
+        CalculationUtils.groupTransactions(recent)
+    }
     val todaySummary = remember(allTransactions) { CalculationUtils.calculateTodaySummary(allTransactions) }
     val paymentBreakdown = remember(allTransactions) { CalculationUtils.calculatePaymentBreakdown(allTransactions, "SALE") }
     val topItems = remember(inventoryStats) {
         inventoryStats.filter { it.totalRevenue > 0.0 || it.netProfit != 0.0 }.take(3)
     }
-    val lowStockItems = remember(inventoryStats, lowStockThreshold) {
-        inventoryStats.filter { it.item.currentStock <= lowStockThreshold }
+    val lowStockItems = remember(inventoryStats, lowStockThreshold, stockWarningsEnabled) {
+        if (!stockWarningsEnabled) emptyList()
+        else inventoryStats.filter { it.item.currentStock <= lowStockThreshold }
             .sortedBy { it.item.currentStock }
     }
 
@@ -124,9 +138,12 @@ fun CleanDashboard(
         }
         allTransactions.filter { it.timestamp >= (now - durationMillis) }
     }
-    val periodRev = periodTransactions.filter { it.type == "SALE" }.sumOf { it.amount }
-    val periodExp = periodTransactions.filter { it.type == "EXPENSE" }.sumOf { it.amount }
-    val marginPercent = if (totalRevenue > 0.0) ((netProfit / totalRevenue) * 100.0) else null
+    val periodRev = remember(periodTransactions) { periodTransactions.filter { it.type == "SALE" }.sumOf { it.amount } }
+    val periodExp = remember(periodTransactions) { periodTransactions.filter { it.type == "EXPENSE" }.sumOf { it.amount } }
+    val barChartData = remember(allTransactions, selectedPeriod) { viewModel.getChartData(allTransactions, selectedPeriod) }
+    val marginPercent = remember(totalRevenue, netProfit) {
+        if (totalRevenue > 0.0) ((netProfit / totalRevenue) * 100.0) else null
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -167,14 +184,12 @@ fun CleanDashboard(
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = CalculationUtils.formatCurrency(netProfit, currency),
+                    AnimatedCurrencyText(
+                        amount = netProfit,
+                        currencySymbol = currency,
                         fontSize = 34.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = (-0.5).sp,
-                        color = if (netProfit >= 0) MaterialTheme.colorScheme.onSurface else semanticColors.expense,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        color = if (netProfit >= 0) MaterialTheme.colorScheme.onSurface else semanticColors.expense
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Row(
@@ -215,7 +230,8 @@ fun CleanDashboard(
             ) {
                 MetricSummaryCard(
                     label = "REVENUE",
-                    amount = CalculationUtils.formatCurrency(totalRevenue, currency),
+                    amount = totalRevenue,
+                    currency = currency,
                     accentColor = semanticColors.profit,
                     containerTint = semanticColors.profitContainer,
                     isPositive = true,
@@ -223,7 +239,8 @@ fun CleanDashboard(
                 )
                 MetricSummaryCard(
                     label = "EXPENSES",
-                    amount = CalculationUtils.formatCurrency(totalExpenses, currency),
+                    amount = totalExpenses,
+                    currency = currency,
                     accentColor = semanticColors.expense,
                     containerTint = semanticColors.expenseContainer,
                     isPositive = false,
@@ -263,19 +280,19 @@ fun CleanDashboard(
                     modifier = Modifier.weight(1f)
                 )
                 QuickActionTile(
-                    label = "Stock",
-                    icon = Icons.Default.Inventory2,
-                    tint = MaterialTheme.colorScheme.primary,
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    onClick = onNavigateToInventory,
+                    label = "Tax",
+                    icon = Icons.Default.AccountBalance,
+                    tint = semanticColors.warning,
+                    containerColor = semanticColors.warningContainer,
+                    onClick = onNavigateToTax,
                     modifier = Modifier.weight(1f)
                 )
             }
         }
 
-        // Low-Stock Alert Banner (when applicable)
-        if (lowStockItems.isNotEmpty()) {
-            item {
+        // Low-Stock Alert Banner (when enabled and applicable)
+        if (stockWarningsEnabled && lowStockItems.isNotEmpty()) {
+            item(key = "low_stock_banner") {
                 val outCount = lowStockItems.count { it.item.currentStock <= 0 }
                 val isCritical = outCount > 0
                 val bannerFg = if (isCritical) semanticColors.expense else semanticColors.warning
@@ -385,10 +402,16 @@ fun CleanDashboard(
                 shape = RoundedCornerShape(20.dp)
             ) {
                 Column(modifier = Modifier.padding(18.dp)) {
-                    if (chartType == "DONUT") {
-                        CircularProfitChart(revenue = periodRev, expense = periodExp)
-                    } else {
-                        ProfitBarChart(viewModel.getChartData(allTransactions, selectedPeriod))
+                    AnimatedContent(
+                        targetState = chartType,
+                        transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(180)) },
+                        label = "dashboard_chart_toggle"
+                    ) { mode ->
+                        if (mode == "DONUT") {
+                            CircularProfitChart(revenue = periodRev, expense = periodExp)
+                        } else {
+                            ProfitBarChart(barChartData)
+                        }
                     }
                 }
             }
@@ -433,8 +456,13 @@ fun CleanDashboard(
                                         color = MaterialTheme.colorScheme.primary
                                     )
                                 }
+                                val animatedShare by animateFloatAsState(
+                                    targetValue = entry.share,
+                                    animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+                                    label = "payment_share_${entry.paymentType}"
+                                )
                                 LinearProgressIndicator(
-                                    progress = { entry.share },
+                                    progress = { animatedShare },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(7.dp)
@@ -545,21 +573,26 @@ fun CleanDashboard(
                 )
             }
         } else {
-            items(groupedRecent) { group ->
-                if (group.size == 1) {
-                    TransactionCard(
-                        tx = group.first(),
-                        showActions = false,
-                        onEdit = {},
-                        onDelete = {}
-                    )
-                } else {
-                    GroupedTransactionCard(
-                        group = group,
-                        showActions = false,
-                        onEditItem = {},
-                        onDeleteItem = {}
-                    )
+            items(
+                items = groupedRecent,
+                key = { group -> group.firstOrNull()?.batchId?.takeIf { it.isNotBlank() } ?: group.first().id }
+            ) { group ->
+                Box(modifier = Modifier.animateItem()) {
+                    if (group.size == 1) {
+                        TransactionCard(
+                            tx = group.first(),
+                            showActions = false,
+                            onEdit = {},
+                            onDelete = {}
+                        )
+                    } else {
+                        GroupedTransactionCard(
+                            group = group,
+                            showActions = false,
+                            onEditItem = {},
+                            onDeleteItem = {}
+                        )
+                    }
                 }
             }
         }
@@ -616,7 +649,8 @@ private fun QuickActionTile(
 @Composable
 private fun MetricSummaryCard(
     label: String,
-    amount: String,
+    amount: Double,
+    currency: String,
     accentColor: Color,
     containerTint: Color,
     isPositive: Boolean,
@@ -650,13 +684,12 @@ private fun MetricSummaryCard(
                 )
             }
             Spacer(modifier = Modifier.height(10.dp))
-            Text(
-                text = amount,
-                style = MaterialTheme.typography.titleLarge,
+            AnimatedCurrencyText(
+                amount = amount,
+                currencySymbol = currency,
+                fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
-                color = accentColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                color = accentColor
             )
         }
     }

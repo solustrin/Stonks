@@ -76,6 +76,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -94,6 +95,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.trin.stonks.data.AccountingViewModel
 import com.trin.stonks.data.InventoryItem
+import com.trin.stonks.data.ReceiptStorageMode
 import com.trin.stonks.data.Transaction
 import com.trin.stonks.ui.components.CollapsibleSection
 import com.trin.stonks.ui.components.EmptyStateCard
@@ -156,8 +158,10 @@ fun TransactionHistoryScreen(
     var sortMenuExpanded by remember { mutableStateOf(false) }
 
     val availableYears = remember(transactions) {
+        val cal = Calendar.getInstance()
         transactions.map { tx ->
-            Calendar.getInstance().apply { timeInMillis = tx.timestamp }.get(Calendar.YEAR)
+            cal.timeInMillis = tx.timestamp
+            cal.get(Calendar.YEAR)
         }.distinct().sortedDescending()
     }
     val monthNames = remember { DateFormatSymbols().shortMonths.toList() }
@@ -165,8 +169,9 @@ fun TransactionHistoryScreen(
     val filtered = remember(
         transactions, filterYear, filterMonth, filterType, filterCreator, filterPayment, searchQuery
     ) {
+        val txCal = Calendar.getInstance()
         transactions.filter { tx ->
-            val txCal = Calendar.getInstance().apply { timeInMillis = tx.timestamp }
+            txCal.timeInMillis = tx.timestamp
             (filterYear == null || filterYear == "All" || txCal.get(Calendar.YEAR).toString() == filterYear) &&
                 (filterMonth == null || (txCal.get(Calendar.MONTH) + 1) == filterMonth) &&
                 (filterType == "All" || tx.type == filterType) &&
@@ -388,24 +393,29 @@ fun TransactionHistoryScreen(
                     )
                 }
             } else {
-                items(grouped) { group ->
-                    if (group.size == 1) {
-                        val tx = group.first()
-                        TransactionCard(
-                            tx = tx,
-                            onEdit = { transactionToEdit = tx },
-                            onDelete = { transactionToDelete = tx },
-                            onDuplicate = { onDuplicateTransaction(tx) },
-                            onCreateInvoice = { onCreateInvoice(listOf(tx)) }
-                        )
-                    } else {
-                        GroupedTransactionCard(
-                            group = group,
-                            onEditItem = { transactionToEdit = it },
-                            onDeleteItem = { transactionToDelete = it },
-                            onDeleteBatch = { batchToDelete = group },
-                            onCreateInvoice = { onCreateInvoice(group) }
-                        )
+                items(
+                    items = grouped,
+                    key = { g -> g.firstOrNull()?.batchId?.takeIf { it.isNotBlank() } ?: g.first().id }
+                ) { group ->
+                    Box(modifier = Modifier.animateItem()) {
+                        if (group.size == 1) {
+                            val tx = group.first()
+                            TransactionCard(
+                                tx = tx,
+                                onEdit = { transactionToEdit = tx },
+                                onDelete = { transactionToDelete = tx },
+                                onDuplicate = { onDuplicateTransaction(tx) },
+                                onCreateInvoice = { onCreateInvoice(listOf(tx)) }
+                            )
+                        } else {
+                            GroupedTransactionCard(
+                                group = group,
+                                onEditItem = { transactionToEdit = it },
+                                onDeleteItem = { transactionToDelete = it },
+                                onDeleteBatch = { batchToDelete = group },
+                                onCreateInvoice = { onCreateInvoice(group) }
+                            )
+                        }
                     }
                 }
             }
@@ -633,7 +643,8 @@ fun TransactionCard(
     val currency = StonksThemeTokens.currencySymbol
     var showReceiptViewer by remember { mutableStateOf(false) }
     var showFullNote by remember { mutableStateOf(false) }
-    val locale = Locale.getDefault()
+    val dateFormatter = remember { SimpleDateFormat("dd MMM yy, HH:mm", Locale.getDefault()) }
+    val formattedDate = remember(tx.timestamp) { dateFormatter.format(Date(tx.timestamp)) }
     val isSale = tx.type == "SALE"
     val accentColor = if (isSale) semanticColors.profit else semanticColors.expense
     val accentBg = if (isSale) semanticColors.profitContainer else semanticColors.expenseContainer
@@ -691,7 +702,7 @@ fun TransactionCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = SimpleDateFormat("dd MMM yy, HH:mm", locale).format(Date(tx.timestamp)),
+                    text = formattedDate,
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
                     maxLines = 1
@@ -833,8 +844,8 @@ fun GroupedTransactionCard(
     val accentBg = if (isSale) semanticColors.profitContainer else semanticColors.expenseContainer
     val creator = first.createdBy
     val paymentType = first.paymentType
-    val locale = Locale.getDefault()
-    val date = SimpleDateFormat("dd MMM yy, HH:mm", locale).format(Date(first.timestamp))
+    val dateFormatter = remember { SimpleDateFormat("dd MMM yy, HH:mm", Locale.getDefault()) }
+    val date = remember(first.timestamp) { dateFormatter.format(Date(first.timestamp)) }
 
     var showReceiptViewer by remember { mutableStateOf(false) }
     var selectedReceiptUrl by remember { mutableStateOf<String?>(null) }
@@ -1057,7 +1068,8 @@ fun MultiItemTransactionDialog(
     profiles: List<String>,
     paymentTypes: List<String>,
     inventoryList: List<InventoryItem>,
-    hasImgbbKey: Boolean = true,
+    hasReceiptSupport: Boolean = true,
+    receiptStorageMode: ReceiptStorageMode = ReceiptStorageMode.LOCAL,
     persistUpdateInventory: Boolean = false,
     defaultUpdateInventory: Boolean = false,
     onPersistUpdateInventoryChanged: (persist: Boolean, currentValue: Boolean) -> Unit = { _, _ -> },
@@ -1081,7 +1093,7 @@ fun MultiItemTransactionDialog(
     val initialProfile = prefill?.createdBy?.takeIf { it in profiles }
         ?: defaultProfile?.takeIf { it in profiles }
         ?: profiles.firstOrNull()
-        ?: "Guest"
+        ?: "Owner"
     val initialPayment = prefill?.paymentType?.takeIf { it in paymentTypes }
         ?: defaultPaymentType?.takeIf { it in paymentTypes }
         ?: paymentTypes.firstOrNull()
@@ -1089,6 +1101,17 @@ fun MultiItemTransactionDialog(
 
     var selectedProfile by remember { mutableStateOf(initialProfile) }
     var selectedPayment by remember { mutableStateOf(initialPayment) }
+
+    LaunchedEffect(profiles) {
+        if (profiles.isNotEmpty() && selectedProfile !in profiles) {
+            selectedProfile = defaultProfile?.takeIf { it in profiles } ?: profiles.first()
+        }
+    }
+    LaunchedEffect(paymentTypes) {
+        if (paymentTypes.isNotEmpty() && selectedPayment !in paymentTypes) {
+            selectedPayment = defaultPaymentType?.takeIf { it in paymentTypes } ?: paymentTypes.first()
+        }
+    }
     var isSale by remember { mutableStateOf(prefill?.isSale ?: true) }
     var affectsStock by remember {
         mutableStateOf(
@@ -1604,19 +1627,34 @@ fun MultiItemTransactionDialog(
                         }
                     }
 
-                    if (!hasImgbbKey) {
+                    if (!hasReceiptSupport) {
                         Text(
-                            text = "Add your ImgBB API key in Settings to upload receipt photos.",
+                            text = "Add your ImgBB API key in Settings, or switch receipt handling to Local Device.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 6.dp)
                         )
                     } else if (receiptUri != null) {
                         Text(
-                            text = "Receipt photo attached",
+                            text = if (receiptStorageMode == ReceiptStorageMode.LOCAL) {
+                                "Receipt photo attached • will be saved on this device"
+                            } else {
+                                "Receipt photo attached • will upload to ImgBB"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    } else {
+                        Text(
+                            text = if (receiptStorageMode == ReceiptStorageMode.LOCAL) {
+                                "Receipt photos are saved privately on this device."
+                            } else {
+                                "Receipt photos will upload to ImgBB Cloud."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 6.dp)
                         )
                     }
