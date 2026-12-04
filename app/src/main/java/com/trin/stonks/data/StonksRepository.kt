@@ -53,6 +53,8 @@ interface StonksRepository {
         removeReceipt: Boolean = false
     )
     fun delete(id: String)
+    suspend fun updateTransactionsStatusByInvoice(invoiceNumber: String, status: String)
+    suspend fun deletePendingTransactionsByInvoice(invoiceNumber: String): List<Transaction>
 
     // Inventory
     fun getInventoryFlow(): Flow<List<InventoryItem>>

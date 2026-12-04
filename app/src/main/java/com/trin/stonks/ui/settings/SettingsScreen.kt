@@ -12,7 +12,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AttachMoney
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.DarkMode
@@ -46,6 +49,7 @@ import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Restore
@@ -82,6 +86,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -91,8 +96,10 @@ import com.trin.stonks.data.StorageMode
 import com.trin.stonks.data.Workspace
 import com.trin.stonks.ui.components.SectionHeader
 import com.trin.stonks.ui.components.StonksCard
+import com.trin.stonks.ui.theme.StonksAccentTheme
 import com.trin.stonks.ui.theme.StonksThemeTokens
 import com.trin.stonks.utils.AppPreferences
+import com.trin.stonks.utils.BackupEncryptionUtils
 import com.trin.stonks.utils.ConfigManager
 import com.trin.stonks.utils.CsvExportUtils
 import com.trin.stonks.utils.LocalReceiptStorage
@@ -113,6 +120,8 @@ fun SettingsScreen(
     projectId: String = "",
     isDarkTheme: Boolean,
     onThemeToggle: (Boolean) -> Unit,
+    accentTheme: StonksAccentTheme = StonksAccentTheme.EMERALD,
+    onAccentThemeChange: (StonksAccentTheme) -> Unit = {},
     rememberWorkspace: Boolean,
     onRememberWorkspaceToggle: (Boolean) -> Unit,
     currencySymbol: String,
@@ -160,6 +169,13 @@ fun SettingsScreen(
     var showThresholdDialog by remember { mutableStateOf(false) }
     var thresholdInput by remember { mutableStateOf(lowStockThreshold.toString()) }
 
+    var showExportPassphraseDialog by remember { mutableStateOf(false) }
+    var exportPassphraseInput by remember { mutableStateOf("") }
+    var pendingExportPassphrase by remember { mutableStateOf("") }
+
+    var pendingEncryptedImportPayload by remember { mutableStateOf<String?>(null) }
+    var importPassphraseInput by remember { mutableStateOf("") }
+
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
@@ -167,9 +183,22 @@ fun SettingsScreen(
             val json = viewModel.exportLocalBackupJson()
             if (json != null) {
                 try {
-                    context.contentResolver.openOutputStream(targetUri)?.bufferedWriter()?.use { it.write(json) }
-                    scope.launch { snackbarHostState.showSnackbar("Local database backup exported") }
+                    val passphrase = pendingExportPassphrase
+                    val payload = if (passphrase.isNotEmpty()) {
+                        BackupEncryptionUtils.encryptBackup(json, passphrase)
+                    } else {
+                        json
+                    }
+                    pendingExportPassphrase = ""
+                    context.contentResolver.openOutputStream(targetUri)?.bufferedWriter()?.use { it.write(payload) }
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            if (passphrase.isNotEmpty()) "Encrypted AES-256 backup exported"
+                            else "Local database backup exported"
+                        )
+                    }
                 } catch (e: Exception) {
+                    pendingExportPassphrase = ""
                     scope.launch { snackbarHostState.showSnackbar("Backup failed: ${e.message}") }
                 }
             }
@@ -181,13 +210,18 @@ fun SettingsScreen(
     ) { uri ->
         uri?.let { sourceUri ->
             try {
-                val json = context.contentResolver.openInputStream(sourceUri)?.bufferedReader()?.use { it.readText() }
-                if (json != null) {
-                    val result = viewModel.importLocalBackupJson(json)
-                    result.onSuccess { count ->
-                        scope.launch { snackbarHostState.showSnackbar("Restored $count workspace(s) from backup") }
-                    }.onFailure { err ->
-                        scope.launch { snackbarHostState.showSnackbar("Restore failed: ${err.message}") }
+                val raw = context.contentResolver.openInputStream(sourceUri)?.bufferedReader()?.use { it.readText() }
+                if (raw != null) {
+                    if (BackupEncryptionUtils.isEncryptedBackup(raw)) {
+                        pendingEncryptedImportPayload = raw
+                        importPassphraseInput = ""
+                    } else {
+                        val result = viewModel.importLocalBackupJson(raw)
+                        result.onSuccess { count ->
+                            scope.launch { snackbarHostState.showSnackbar("Restored $count workspace(s) from backup") }
+                        }.onFailure { err ->
+                            scope.launch { snackbarHostState.showSnackbar("Restore failed: ${err.message}") }
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -217,6 +251,102 @@ fun SettingsScreen(
                         Switch(checked = isDarkTheme, onCheckedChange = onThemeToggle)
                     }
                 )
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Palette,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "App Color & Icon",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "${accentTheme.label} • Also updates your home-screen app icon",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        StonksAccentTheme.entries.forEach { themeOption ->
+                            val selected = accentTheme == themeOption
+                            Surface(
+                                onClick = {
+                                    if (!selected) onAccentThemeChange(themeOption)
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                },
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .clip(CircleShape)
+                                            .background(themeOption.swatchColor),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (selected) {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = "Selected",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = themeOption.label.substringBefore(" "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 HorizontalDivider(
                     modifier = Modifier.padding(horizontal = 16.dp),
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
@@ -373,7 +503,7 @@ fun SettingsScreen(
                     iconBg = semanticColors.profitContainer,
                     title = if (storageMode == StorageMode.LOCAL) "Local Device Database" else "Firebase Cloud Database",
                     subtitle = if (storageMode == StorageMode.LOCAL) {
-                        "${workspaces.size} workspace(s) stored privately offline"
+                        "${workspaces.size} workspace(s) encrypted with AES-256-GCM"
                     } else {
                         projectId.ifBlank { "Connected to Firestore" }
                     },
@@ -383,7 +513,7 @@ fun SettingsScreen(
                             color = semanticColors.profitContainer
                         ) {
                             Text(
-                                text = if (storageMode == StorageMode.LOCAL) "Offline" else "Connected",
+                                text = if (storageMode == StorageMode.LOCAL) "AES-256" else "Connected",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = semanticColors.profit,
@@ -402,14 +532,14 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = Icons.Default.Image,
                         title = "Local Receipt Photos",
-                        subtitle = "$localReceiptCount receipt photo(s) stored on device (${localReceiptSizeKb} KB)",
+                        subtitle = "$localReceiptCount encrypted receipt(s) on device (${localReceiptSizeKb} KB)",
                         trailing = {
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
                             ) {
                                 Text(
-                                    text = "On Device",
+                                    text = "Encrypted",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -425,13 +555,13 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = Icons.Default.Backup,
                         title = "Backup Local Database",
-                        subtitle = "Export all local workspaces to a JSON backup file",
+                        subtitle = "Export workspaces with optional AES-256 passphrase protection",
                         trailing = {
                             OutlinedButton(
                                 shape = RoundedCornerShape(10.dp),
                                 onClick = {
-                                    val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-                                    exportBackupLauncher.launch("stonks_backup_$stamp.json")
+                                    exportPassphraseInput = ""
+                                    showExportPassphraseDialog = true
                                 }
                             ) {
                                 Text("Export")
@@ -445,7 +575,7 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = Icons.Default.Restore,
                         title = "Restore Local Backup",
-                        subtitle = "Import workspaces from a previously exported JSON file",
+                        subtitle = "Import encrypted or plain JSON backup files",
                         trailing = {
                             OutlinedButton(
                                 shape = RoundedCornerShape(10.dp),
@@ -1162,6 +1292,107 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { paymentTypeToDelete = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showExportPassphraseDialog) {
+        AlertDialog(
+            onDismissRequest = { showExportPassphraseDialog = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(20.dp),
+            title = { Text("Encrypt Backup File?", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Enter a passphrase to protect your backup with AES-256-GCM (PBKDF2), or leave blank for standard JSON.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = exportPassphraseInput,
+                        onValueChange = { exportPassphraseInput = it },
+                        label = { Text("Backup Passphrase (Optional)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingExportPassphrase = exportPassphraseInput
+                        showExportPassphraseDialog = false
+                        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                        val suffix = if (pendingExportPassphrase.isNotEmpty()) "_encrypted" else ""
+                        exportBackupLauncher.launch("stonks_backup_${stamp}${suffix}.json")
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(if (exportPassphraseInput.isNotEmpty()) "Export Encrypted" else "Export Plain JSON")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExportPassphraseDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (pendingEncryptedImportPayload != null) {
+        AlertDialog(
+            onDismissRequest = { pendingEncryptedImportPayload = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(20.dp),
+            title = { Text("Unlock Encrypted Backup", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "This backup is encrypted with AES-256-GCM. Enter the passphrase used when exporting it.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = importPassphraseInput,
+                        onValueChange = { importPassphraseInput = it },
+                        label = { Text("Passphrase") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = importPassphraseInput.isNotEmpty(),
+                    onClick = {
+                        val payload = pendingEncryptedImportPayload!!
+                        val decrypted = BackupEncryptionUtils.decryptBackup(payload, importPassphraseInput)
+                        decrypted.onSuccess { plainJson ->
+                            val result = viewModel.importLocalBackupJson(plainJson)
+                            pendingEncryptedImportPayload = null
+                            importPassphraseInput = ""
+                            result.onSuccess { count ->
+                                scope.launch { snackbarHostState.showSnackbar("Decrypted & restored $count workspace(s)") }
+                            }.onFailure { err ->
+                                scope.launch { snackbarHostState.showSnackbar("Restore failed: ${err.message}") }
+                            }
+                        }.onFailure { err ->
+                            scope.launch { snackbarHostState.showSnackbar(err.message ?: "Incorrect passphrase") }
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Decrypt & Restore")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingEncryptedImportPayload = null
+                    importPassphraseInput = ""
+                }) { Text("Cancel") }
             }
         )
     }

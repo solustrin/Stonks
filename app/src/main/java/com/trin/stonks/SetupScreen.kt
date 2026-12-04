@@ -134,7 +134,7 @@ fun SetupScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val semanticColors = StonksThemeTokens.colors
-    val prefs = remember { context.getSharedPreferences(AppPreferences.PREFS_NAME, Context.MODE_PRIVATE) }
+    val prefs = remember { AppPreferences.getEncryptedPrefs(context) }
 
     // Check if local DB already contains workspaces
     val existingLocalRepo = remember { LocalRepository.create(context) }

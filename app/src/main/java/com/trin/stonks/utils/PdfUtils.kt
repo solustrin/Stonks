@@ -29,7 +29,8 @@ object PdfUtils {
         shareMode: Boolean,
         timestamp: Long = System.currentTimeMillis(),
         currencySymbol: String = "RM",
-        status: String = "UNPAID"
+        status: String = "UNPAID",
+        accentColorHex: String = "#059669"
     ) {
         val pageWidth = 595
         val pageHeight = 842
@@ -37,6 +38,12 @@ object PdfUtils {
         val rightMargin = 545f
         val footerY = 800f
         val maxContentY = footerY - 40f
+
+        val accentColor = try {
+            Color.parseColor(accentColorHex)
+        } catch (_: Exception) {
+            Color.parseColor("#059669")
+        }
 
         val pdfDocument = PdfDocument()
         try {
@@ -50,6 +57,7 @@ object PdfUtils {
             val textPaint = Paint().apply { typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL); textSize = 11f; color = Color.BLACK }
             val boldTextPaint = Paint(textPaint).apply { typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD) }
             val linePaint = Paint().apply { color = Color.LTGRAY; strokeWidth = 1f }
+            val accentLinePaint = Paint().apply { color = accentColor; strokeWidth = 2.2f }
             val tableHeaderBgPaint = Paint().apply { color = Color.parseColor("#F8F9FA") }
 
             val rightAlignText = Paint(textPaint).apply { textAlign = Paint.Align.RIGHT }
@@ -74,6 +82,26 @@ object PdfUtils {
                 yPos += 25f
             }
 
+            fun wrapTextLines(raw: String, paint: Paint, maxWidth: Float): List<String> {
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty()) return listOf("")
+                val lines = mutableListOf<String>()
+                var remaining = trimmed
+                while (remaining.isNotEmpty()) {
+                    val count = paint.breakText(remaining, true, maxWidth, null)
+                    if (count <= 0) break
+                    if (count >= remaining.length) {
+                        lines.add(remaining.trimEnd())
+                        break
+                    }
+                    val lastSpace = remaining.lastIndexOf(' ', count)
+                    val splitAt = if (lastSpace > 0) lastSpace else count
+                    lines.add(remaining.substring(0, splitAt).trimEnd())
+                    remaining = remaining.substring(splitAt).trimStart()
+                }
+                return if (lines.isEmpty()) listOf(trimmed) else lines
+            }
+
             fun ensureSpace(neededHeight: Float, repeatTableHeader: Boolean = false) {
                 if (yPos + neededHeight > maxContentY) {
                     drawFooter()
@@ -88,9 +116,7 @@ object PdfUtils {
                 }
             }
 
-            // --- HEADER ---
-            val accentBarPaint = Paint().apply { color = Color.parseColor("#059669") }
-            canvas.drawRect(0f, 0f, pageWidth.toFloat(), 10f, accentBarPaint)
+            // --- HEADER (clean minimalist A4 without top colored bar) ---
             canvas.drawText("INVOICE", leftMargin, yPos, titlePaint)
             if (status.equals("PAID", ignoreCase = true)) {
                 val paidBadgeBg = Paint().apply { color = Color.parseColor("#DCFCE7") }
@@ -100,6 +126,14 @@ object PdfUtils {
                 }
                 canvas.drawRoundRect(leftMargin + 130f, yPos - 20f, leftMargin + 186f, yPos - 2f, 6f, 6f, paidBadgeBg)
                 canvas.drawText("PAID", leftMargin + 144f, yPos - 7f, paidBadgeText)
+            } else {
+                val unpaidBadgeBg = Paint().apply { color = Color.parseColor("#FEF3C7") }
+                val unpaidBadgeText = Paint(boldTextPaint).apply {
+                    color = Color.parseColor("#B45309")
+                    textSize = 11f
+                }
+                canvas.drawRoundRect(leftMargin + 130f, yPos - 20f, leftMargin + 198f, yPos - 2f, 6f, 6f, unpaidBadgeBg)
+                canvas.drawText("UNPAID", leftMargin + 142f, yPos - 7f, unpaidBadgeText)
             }
 
             // Sender Info (Right Aligned)
@@ -109,7 +143,7 @@ object PdfUtils {
             }
 
             yPos += 30f
-            canvas.drawLine(leftMargin, yPos, rightMargin, yPos, linePaint)
+            canvas.drawLine(leftMargin, yPos, rightMargin, yPos, accentLinePaint)
             yPos += 25f
 
             // --- INVOICE DETAILS & BILL TO ---
@@ -150,15 +184,23 @@ object PdfUtils {
 
             // --- TABLE ITEMS ---
             var subtotal = 0.0
+            val maxDescWidth = 248f
             items.forEach { (name, qty, price) ->
-                ensureSpace(32f, repeatTableHeader = true)
+                val wrappedDesc = wrapTextLines(name, textPaint, maxDescWidth)
+                val rowExtraHeight = (wrappedDesc.size - 1).coerceAtLeast(0) * 14f
+                ensureSpace(32f + rowExtraHeight, repeatTableHeader = true)
                 val lineTotal = qty * price
                 subtotal += lineTotal
 
-                canvas.drawText(name, leftMargin + 8f, yPos, textPaint)
+                canvas.drawText(wrappedDesc.first(), leftMargin + 8f, yPos, textPaint)
                 canvas.drawText(qty.toString(), 360f, yPos, rightAlignText)
                 canvas.drawText("$currencySymbol ${"%.2f".format(price)}", 450f, yPos, rightAlignText)
                 canvas.drawText("$currencySymbol ${"%.2f".format(lineTotal)}", rightMargin - 8f, yPos, rightAlignText)
+
+                for (i in 1 until wrappedDesc.size) {
+                    yPos += 14f
+                    canvas.drawText(wrappedDesc[i], leftMargin + 8f, yPos, textPaint)
+                }
 
                 yPos += 10f
                 canvas.drawLine(leftMargin, yPos, rightMargin, yPos, linePaint)
@@ -193,7 +235,7 @@ object PdfUtils {
             }
 
             val totalLabelPaint = Paint(headerPaint).apply { textSize = 16f; textAlign = Paint.Align.RIGHT }
-            val totalValuePaint = Paint(titlePaint).apply { textSize = 16f; textAlign = Paint.Align.RIGHT }
+            val totalValuePaint = Paint(titlePaint).apply { textSize = 16f; textAlign = Paint.Align.RIGHT; color = accentColor }
 
             canvas.drawText("Total Due:", totalsLabelX, yPos, totalLabelPaint)
             canvas.drawText("$currencySymbol ${"%.2f".format(finalTotalDue)}", rightMargin - 8f, yPos, totalValuePaint)
@@ -204,10 +246,13 @@ object PdfUtils {
                 yPos += 50f
                 canvas.drawText("Notes:", leftMargin, yPos, headerPaint)
                 yPos += 15f
-                notes.split("\n").forEach { line ->
-                    ensureSpace(18f)
-                    canvas.drawText(line.trim(), leftMargin, yPos, textPaint)
-                    yPos += 14f
+                val maxNotesWidth = rightMargin - leftMargin
+                notes.split("\n").forEach { paragraph ->
+                    wrapTextLines(paragraph, textPaint, maxNotesWidth).forEach { line ->
+                        ensureSpace(18f)
+                        canvas.drawText(line, leftMargin, yPos, textPaint)
+                        yPos += 14f
+                    }
                 }
             }
 

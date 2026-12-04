@@ -58,24 +58,35 @@ class AccountingViewModel(private val repository: StonksRepository) : ViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val totalRevenue: StateFlow<Double> = allTransactions
-        .map { list -> list.filter { it.type == "SALE" }.sumOf { it.amount } }
+        .map { list -> list.filter { it.type == "SALE" && it.isPaid }.sumOf { it.amount } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
 
     val totalExpenses: StateFlow<Double> = allTransactions
-        .map { list -> list.filter { it.type == "EXPENSE" }.sumOf { it.amount } }
+        .map { list -> list.filter { it.type == "EXPENSE" && it.isPaid }.sumOf { it.amount } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
 
     val netProfit: StateFlow<Double> = combine(totalRevenue, totalExpenses) { r, e -> r - e }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+
+    val pendingReceivables: StateFlow<Double> = allTransactions
+        .map { list -> list.filter { it.type == "SALE" && it.isPending }.sumOf { it.amount } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+
+    val pendingInvoiceCount: StateFlow<Int> = allTransactions
+        .map { list ->
+            val pending = list.filter { it.type == "SALE" && it.isPending }
+            pending.map { it.invoiceNumber.ifBlank { it.id } }.distinct().size
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     val inventory: StateFlow<List<InventoryItem>> = _currentWorkspaceId.flatMapLatest { id ->
         repository.currentWorkspaceId = id
         repository.getInventoryFlow()
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Optimized O(N + M) aggregation by pre-grouping transactions by lowercase item name
+    // Optimized O(N + M) aggregation by pre-grouping realized (PAID) transactions by lowercase item name
     val inventoryStats: StateFlow<List<InventoryStats>> = combine(inventory, allTransactions) { inv, txs ->
-        val txByName = txs.groupBy { it.itemName.lowercase(Locale.ROOT) }
+        val txByName = txs.filter { it.isPaid }.groupBy { it.itemName.lowercase(Locale.ROOT) }
         inv.map { stock ->
             val related = txByName[stock.name.lowercase(Locale.ROOT)].orEmpty()
             var rev = 0.0
@@ -240,10 +251,138 @@ class AccountingViewModel(private val repository: StonksRepository) : ViewModel(
         }
     }
 
+    /**
+     * Saves an edited CloudInvoice and reconciles any linked PENDING ledger transactions
+     * (including reversing and re-applying reserved stock deltas) so Ledger & Stock stay in sync.
+     */
+    fun updateSavedInvoice(updated: CloudInvoice) {
+        viewModelScope.launch {
+            try {
+                repository.saveInvoiceToCloud(updated)
+                val removedPending = repository.deletePendingTransactionsByInvoice(updated.invoiceNumber)
+                if (removedPending.isNotEmpty()) {
+                    removedPending.forEach { tx ->
+                        if (tx.affectsStock) {
+                            val reversal = -CalculationUtils.calculateStockDelta(tx.type, tx.quantity)
+                            findInventoryItemId(tx.itemName)?.let { repository.adjustStock(it, reversal) }
+                        }
+                    }
+                    val preservedCreator = removedPending.first().createdBy
+                    val preservedPayment = removedPending.first().paymentType
+                    val preservedDeductStock = removedPending.any { it.affectsStock }
+                    insertInvoiceTransactions(
+                        invoice = updated,
+                        createdBy = preservedCreator,
+                        paymentType = preservedPayment,
+                        deductStock = preservedDeductStock
+                    )
+                } else {
+                    val txStatus = if (updated.status.equals("PAID", ignoreCase = true)) {
+                        Transaction.STATUS_PAID
+                    } else {
+                        Transaction.STATUS_PENDING
+                    }
+                    repository.updateTransactionsStatusByInvoice(updated.invoiceNumber, txStatus)
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("StonksError", "Failed to update saved invoice: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Records an unpaid invoice's line items in the Ledger as PENDING sales so they do not
+     * inflate realized profit/tax until marked PAID, while optionally reserving stock once.
+     */
+    fun recordPendingInvoiceSale(
+        invoice: CloudInvoice,
+        createdBy: String,
+        paymentType: String,
+        deductStock: Boolean
+    ) {
+        viewModelScope.launch {
+            try {
+                insertInvoiceTransactions(
+                    invoice = invoice,
+                    createdBy = createdBy,
+                    paymentType = paymentType,
+                    deductStock = deductStock
+                )
+            } catch (e: Exception) {
+                android.util.Log.e("StonksError", "Failed to record pending invoice sale: ${e.message}")
+            }
+        }
+    }
+
+    private suspend fun insertInvoiceTransactions(
+        invoice: CloudInvoice,
+        createdBy: String,
+        paymentType: String,
+        deductStock: Boolean
+    ) {
+        val items = invoice.items
+        if (items.isEmpty()) return
+        val subtotal = items.sumOf { it.quantity * it.price }
+        val scale = if (subtotal > 0.0 && invoice.totalDue > 0.0) invoice.totalDue / subtotal else 1.0
+        val batchId = if (items.size > 1) "inv_${invoice.invoiceNumber}" else ""
+        val cleanCreator = createdBy.trim().ifBlank { profiles.value.firstOrNull() ?: "Owner" }
+        val cleanPayment = paymentType.trim().ifBlank { paymentTypes.value.firstOrNull() ?: "Invoice" }
+        val initialStatus = if (invoice.status.equals("PAID", ignoreCase = true)) {
+            Transaction.STATUS_PAID
+        } else {
+            Transaction.STATUS_PENDING
+        }
+
+        val resolvedItemIds = mutableMapOf<String, String>()
+        if (deductStock) {
+            items.forEach { line ->
+                val existingId = findInventoryItemId(line.name)
+                val itemId = existingId ?: repository.upsertInventoryItem(line.name, line.price, updatePrice = true)
+                resolvedItemIds[line.name.lowercase(Locale.ROOT)] = itemId
+            }
+        }
+
+        items.forEach { line ->
+            val lineAmount = (line.quantity * line.price * scale).coerceAtLeast(0.0)
+            repository.insert(
+                Transaction(
+                    type = "SALE",
+                    itemName = line.name,
+                    amount = lineAmount,
+                    quantity = line.quantity,
+                    unitPrice = if (line.quantity > 0) lineAmount / line.quantity else line.price,
+                    createdBy = cleanCreator,
+                    paymentType = cleanPayment,
+                    timestamp = invoice.timestamp,
+                    batchId = batchId,
+                    note = "Invoice ${invoice.invoiceNumber} • ${invoice.clientName}",
+                    affectsStock = deductStock,
+                    status = initialStatus,
+                    invoiceNumber = invoice.invoiceNumber
+                )
+            )
+        }
+
+        if (deductStock) {
+            items.forEach { line ->
+                val itemId = resolvedItemIds[line.name.lowercase(Locale.ROOT)] ?: findInventoryItemId(line.name)
+                if (itemId != null) {
+                    repository.adjustStock(itemId, CalculationUtils.calculateStockDelta("SALE", line.quantity))
+                }
+            }
+        }
+    }
+
     fun updateCloudInvoiceStatus(invoiceNumber: String, status: String) {
         viewModelScope.launch {
             try {
                 repository.updateCloudInvoiceStatus(invoiceNumber, status)
+                val txStatus = if (status.equals("PAID", ignoreCase = true)) {
+                    Transaction.STATUS_PAID
+                } else {
+                    Transaction.STATUS_PENDING
+                }
+                repository.updateTransactionsStatusByInvoice(invoiceNumber, txStatus)
             } catch (e: Exception) {
                 android.util.Log.e("StonksError", "Failed to update invoice status: ${e.message}")
             }
@@ -254,52 +393,34 @@ class AccountingViewModel(private val repository: StonksRepository) : ViewModel(
         viewModelScope.launch {
             try {
                 repository.deleteCloudInvoice(invoiceNumber)
+                val removedPending = repository.deletePendingTransactionsByInvoice(invoiceNumber)
+                removedPending.forEach { tx ->
+                    if (tx.affectsStock) {
+                        val reversal = -CalculationUtils.calculateStockDelta(tx.type, tx.quantity)
+                        findInventoryItemId(tx.itemName)?.let { repository.adjustStock(it, reversal) }
+                    }
+                }
             } catch (e: Exception) {
                 android.util.Log.e("StonksError", "Failed to delete invoice: ${e.message}")
             }
         }
     }
 
+    fun getChartBuckets(
+        transactions: List<Transaction>,
+        period: ChartPeriod,
+        allTimeGrouping: AllTimeGrouping = AllTimeGrouping.MONTH
+    ): List<com.trin.stonks.utils.ChartBucket> {
+        return CalculationUtils.buildPeriodChartBuckets(
+            transactions = transactions,
+            period = period,
+            allTimeGrouping = allTimeGrouping
+        )
+    }
+
     fun getChartData(transactions: List<Transaction>, period: ChartPeriod): List<Triple<String, Double, Int>> {
-        val now = System.currentTimeMillis()
-        val durationMillis = when (period) {
-            ChartPeriod.HOUR -> 24 * 60 * 60 * 1000L
-            ChartPeriod.DAY -> 7 * 24 * 60 * 60 * 1000L
-            ChartPeriod.WEEK -> 28 * 24 * 60 * 60 * 1000L
-            ChartPeriod.MONTH -> 365L * 24 * 60 * 60 * 1000L
-            ChartPeriod.YEAR -> 5L * 365 * 24 * 60 * 60 * 1000L
-        }
-        val filtered = transactions.filter { it.timestamp >= (now - durationMillis) }
-        val fmt = when (period) {
-            ChartPeriod.HOUR -> SimpleDateFormat("HH:00", Locale.getDefault())
-            ChartPeriod.DAY -> SimpleDateFormat("MMM d", Locale.getDefault())
-            ChartPeriod.WEEK -> SimpleDateFormat("MMM d", Locale.getDefault())
-            ChartPeriod.MONTH -> SimpleDateFormat("MMM yy", Locale.getDefault())
-            ChartPeriod.YEAR -> SimpleDateFormat("yyyy", Locale.getDefault())
-        }
-
-        val cal = Calendar.getInstance()
-        val grouped = filtered.groupBy { tx ->
-            if (period == ChartPeriod.WEEK) {
-                cal.timeInMillis = tx.timestamp
-                cal.set(Calendar.DAY_OF_WEEK, cal.firstDayOfWeek)
-                fmt.format(cal.time)
-            } else {
-                fmt.format(Date(tx.timestamp))
-            }
-        }
-
-        data class ChartEntry(val label: String, val total: Double, val count: Int, val minTimestamp: Long)
-        val entries = grouped.map { (label, txs) ->
-            ChartEntry(
-                label = label,
-                total = txs.sumOf { if (it.type == "SALE") it.amount else -it.amount },
-                count = txs.size,
-                minTimestamp = txs.minOf { it.timestamp }
-            )
-        }
-        return entries.sortedBy { it.minTimestamp }
-            .map { Triple(it.label, it.total, it.count) }
+        return getChartBuckets(transactions, period)
+            .map { Triple(it.label, it.netProfit, it.transactionCount) }
     }
 
     val clients: StateFlow<List<SavedClient>> = _currentWorkspaceId.flatMapLatest { id ->

@@ -213,6 +213,7 @@ object TaxCalculatorUtils {
         val includedTxs = mutableListOf<Transaction>()
 
         for (tx in transactions) {
+            if (tx.isPending) continue
             val isIncluded = tx.id !in excludedTransactionIds
             if (tx.type == "SALE") {
                 totalSaleCount++

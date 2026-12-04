@@ -16,6 +16,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,6 +41,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
+import androidx.compose.material.icons.automirrored.filled.ShowChart
 import androidx.compose.material.icons.automirrored.filled.TrendingDown
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.AccountBalance
@@ -67,15 +70,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.trin.stonks.data.AccountingViewModel
+import com.trin.stonks.data.AllTimeGrouping
 import com.trin.stonks.data.ChartPeriod
 import com.trin.stonks.ui.components.AnimatedCurrencyText
 import com.trin.stonks.ui.components.EmptyStateCard
@@ -85,8 +94,11 @@ import com.trin.stonks.ui.theme.StonksThemeTokens
 import com.trin.stonks.ui.transactions.GroupedTransactionCard
 import com.trin.stonks.ui.transactions.TransactionCard
 import com.trin.stonks.utils.CalculationUtils
+import com.trin.stonks.utils.ChartBucket
 import kotlinx.coroutines.delay
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 @Composable
 fun CleanDashboard(
@@ -96,6 +108,7 @@ fun CleanDashboard(
     onNavigateToHistory: () -> Unit,
     onNavigateToInventory: () -> Unit = {},
     onNavigateToInvoice: () -> Unit = {},
+    onNavigateToPendingInvoices: () -> Unit = onNavigateToInvoice,
     onNavigateToTax: () -> Unit = {},
     onAddSale: () -> Unit = {},
     onAddExpense: () -> Unit = {},
@@ -104,12 +117,15 @@ fun CleanDashboard(
     val netProfit by viewModel.netProfit.collectAsState()
     val totalRevenue by viewModel.totalRevenue.collectAsState()
     val totalExpenses by viewModel.totalExpenses.collectAsState()
+    val pendingReceivables by viewModel.pendingReceivables.collectAsState()
+    val pendingInvoiceCount by viewModel.pendingInvoiceCount.collectAsState()
     val allTransactions by viewModel.allTransactions.collectAsState()
     val inventoryStats by viewModel.inventoryStats.collectAsState()
     val semanticColors = StonksThemeTokens.colors
     val currency = StonksThemeTokens.currencySymbol
 
     var selectedPeriod by remember { mutableStateOf(ChartPeriod.WEEK) }
+    var allTimeGrouping by remember { mutableStateOf(AllTimeGrouping.MONTH) }
     var chartType by remember { mutableStateOf("DONUT") }
 
     val groupedRecent = remember(allTransactions) {
@@ -128,19 +144,16 @@ fun CleanDashboard(
     }
 
     val periodTransactions = remember(allTransactions, selectedPeriod) {
-        val now = System.currentTimeMillis()
-        val durationMillis = when (selectedPeriod) {
-            ChartPeriod.HOUR -> 24 * 60 * 60 * 1000L
-            ChartPeriod.DAY -> 7 * 24 * 60 * 60 * 1000L
-            ChartPeriod.WEEK -> 28 * 24 * 60 * 60 * 1000L
-            ChartPeriod.MONTH -> 365L * 24 * 60 * 60 * 1000L
-            ChartPeriod.YEAR -> 5L * 365 * 24 * 60 * 60 * 1000L
-        }
-        allTransactions.filter { it.timestamp >= (now - durationMillis) }
+        CalculationUtils.filterTransactionsForPeriod(allTransactions, selectedPeriod)
     }
     val periodRev = remember(periodTransactions) { periodTransactions.filter { it.type == "SALE" }.sumOf { it.amount } }
     val periodExp = remember(periodTransactions) { periodTransactions.filter { it.type == "EXPENSE" }.sumOf { it.amount } }
-    val barChartData = remember(allTransactions, selectedPeriod) { viewModel.getChartData(allTransactions, selectedPeriod) }
+    val chartBuckets = remember(allTransactions, selectedPeriod, allTimeGrouping) {
+        viewModel.getChartBuckets(allTransactions, selectedPeriod, allTimeGrouping)
+    }
+    val periodRangeLabel = remember(selectedPeriod, allTimeGrouping) {
+        CalculationUtils.getPeriodRangeLabel(selectedPeriod, allTimeGrouping)
+    }
     val marginPercent = remember(totalRevenue, netProfit) {
         if (totalRevenue > 0.0) ((netProfit / totalRevenue) * 100.0) else null
     }
@@ -187,6 +200,7 @@ fun CleanDashboard(
                     AnimatedCurrencyText(
                         amount = netProfit,
                         currencySymbol = currency,
+                        compact = abs(netProfit) >= 1_000_000.0,
                         fontSize = 34.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = if (netProfit >= 0) MaterialTheme.colorScheme.onSurface else semanticColors.expense
@@ -209,10 +223,13 @@ fun CleanDashboard(
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
                             ) {
                                 Text(
-                                    text = "Today: ${CalculationUtils.formatSignedCurrency(todaySummary.netProfit, currency)} (${todaySummary.transactionCount})",
+                                    text = "Today: ${CalculationUtils.formatCompactSignedCurrency(todaySummary.netProfit, currency)} (${todaySummary.transactionCount})",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = if (todayPositive) semanticColors.profit else semanticColors.expense,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
@@ -249,44 +266,85 @@ fun CleanDashboard(
             }
         }
 
-        // Quick Actions Strip
+        // Compact Quick Links (Invoice & Tax — Sale/Expense handled by compact + button)
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                QuickActionTile(
-                    label = "Sale",
-                    icon = Icons.AutoMirrored.Filled.TrendingUp,
-                    tint = semanticColors.profit,
-                    containerColor = semanticColors.profitContainer,
-                    onClick = onAddSale,
-                    modifier = Modifier.weight(1f)
-                )
-                QuickActionTile(
-                    label = "Expense",
-                    icon = Icons.AutoMirrored.Filled.TrendingDown,
-                    tint = semanticColors.expense,
-                    containerColor = semanticColors.expenseContainer,
-                    onClick = onAddExpense,
-                    modifier = Modifier.weight(1f)
-                )
-                QuickActionTile(
-                    label = "Invoice",
+                QuickActionPill(
+                    label = "New Invoice",
                     icon = Icons.Default.Receipt,
                     tint = semanticColors.info,
                     containerColor = semanticColors.infoContainer,
                     onClick = onNavigateToInvoice,
                     modifier = Modifier.weight(1f)
                 )
-                QuickActionTile(
-                    label = "Tax",
+                QuickActionPill(
+                    label = "Tax Summary",
                     icon = Icons.Default.AccountBalance,
                     tint = semanticColors.warning,
                     containerColor = semanticColors.warningContainer,
                     onClick = onNavigateToTax,
                     modifier = Modifier.weight(1f)
                 )
+            }
+        }
+
+        // Pending Invoices / Receivables Banner (when unpaid invoice sales exist)
+        if (pendingReceivables > 0.0) {
+            item(key = "pending_invoices_banner") {
+                StonksCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = semanticColors.warningContainer.copy(alpha = 0.45f),
+                    borderColor = semanticColors.warning.copy(alpha = 0.4f),
+                    onClick = onNavigateToPendingInvoices
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(semanticColors.warningContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Receipt,
+                                contentDescription = "Pending Invoices",
+                                tint = semanticColors.warning,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${CalculationUtils.formatCompactCurrency(pendingReceivables, currency)} pending payment",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = semanticColors.warning,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "$pendingInvoiceCount unpaid ${if (pendingInvoiceCount == 1) "invoice" else "invoices"} • Counts toward profit once marked Paid",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "Open Invoices",
+                            tint = semanticColors.warning
+                        )
+                    }
+                }
             }
         }
 
@@ -362,7 +420,7 @@ fun CleanDashboard(
             Spacer(modifier = Modifier.height(4.dp))
             SectionHeader(
                 title = "Breakdown",
-                subtitle = "Performance over selected timeframe",
+                subtitle = periodRangeLabel,
                 action = {
                     ChartTypeToggle(
                         chartType = chartType,
@@ -383,13 +441,55 @@ fun CleanDashboard(
                     FilterChip(
                         selected = selectedPeriod == period,
                         onClick = { selectedPeriod = period },
-                        label = { Text(period.label) },
+                        label = { Text(period.label, maxLines = 1, softWrap = false) },
                         shape = RoundedCornerShape(10.dp),
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                             selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                     )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = selectedPeriod == ChartPeriod.ALL_TIME && chartType != "DONUT",
+                enter = expandVertically(tween(200)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(180)) + fadeOut(tween(150))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Group:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(end = 2.dp)
+                    )
+                    AllTimeGrouping.entries.forEach { grp ->
+                        val selected = allTimeGrouping == grp
+                        Surface(
+                            onClick = { allTimeGrouping = grp },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                            )
+                        ) {
+                            Text(
+                                text = grp.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -407,10 +507,10 @@ fun CleanDashboard(
                         transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(180)) },
                         label = "dashboard_chart_toggle"
                     ) { mode ->
-                        if (mode == "DONUT") {
-                            CircularProfitChart(revenue = periodRev, expense = periodExp)
-                        } else {
-                            ProfitBarChart(barChartData)
+                        when (mode) {
+                            "DONUT" -> CircularProfitChart(revenue = periodRev, expense = periodExp)
+                            "POINT" -> ProfitTrendPointChart(data = chartBuckets, rangeLabel = periodRangeLabel)
+                            else -> ProfitBarChart(data = chartBuckets, rangeLabel = periodRangeLabel)
                         }
                     }
                 }
@@ -450,10 +550,12 @@ fun CleanDashboard(
                                         modifier = Modifier.weight(1f)
                                     )
                                     Text(
-                                        text = "${CalculationUtils.formatCurrency(entry.totalAmount, currency)} • ${(entry.share * 100).toInt()}%",
+                                        text = "${CalculationUtils.formatCompactCurrency(entry.totalAmount, currency)} • ${(entry.share * 100).toInt()}%",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.primary
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                                 val animatedShare by animateFloatAsState(
@@ -526,16 +628,21 @@ fun CleanDashboard(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "Rev ${CalculationUtils.formatCurrency(stat.totalRevenue, currency)} • ${stat.item.currentStock} left",
+                                        text = "Rev ${CalculationUtils.formatCompactCurrency(stat.totalRevenue, currency)} • ${stat.item.currentStock} left",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = CalculationUtils.formatSignedCurrency(stat.netProfit, currency),
+                                    text = CalculationUtils.formatCompactSignedCurrency(stat.netProfit, currency),
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (stat.netProfit >= 0) semanticColors.profit else semanticColors.expense
+                                    color = if (stat.netProfit >= 0) semanticColors.profit else semanticColors.expense,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                             if (idx < topItems.lastIndex) {
@@ -600,7 +707,7 @@ fun CleanDashboard(
 }
 
 @Composable
-private fun QuickActionTile(
+private fun QuickActionPill(
     label: String,
     icon: ImageVector,
     tint: Color,
@@ -613,17 +720,17 @@ private fun QuickActionTile(
         shape = RoundedCornerShape(14.dp),
         onClick = onClick
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 12.dp, horizontal = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .size(30.dp)
+                    .clip(RoundedCornerShape(9.dp))
                     .background(containerColor),
                 contentAlignment = Alignment.Center
             ) {
@@ -631,16 +738,23 @@ private fun QuickActionTile(
                     imageVector = icon,
                     contentDescription = label,
                     tint = tint,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(16.dp)
                 )
             }
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp)
             )
         }
     }
@@ -687,6 +801,7 @@ private fun MetricSummaryCard(
             AnimatedCurrencyText(
                 amount = amount,
                 currencySymbol = currency,
+                compact = true,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 color = accentColor
@@ -711,7 +826,8 @@ private fun ChartTypeToggle(
         ) {
             listOf(
                 Triple("DONUT", "Donut", Icons.Default.PieChart),
-                Triple("BAR", "Bar", Icons.Default.BarChart)
+                Triple("BAR", "Bar", Icons.Default.BarChart),
+                Triple("POINT", "Trend", Icons.AutoMirrored.Filled.ShowChart)
             ).forEach { (id, label, icon) ->
                 val selected = chartType == id
                 Surface(
@@ -720,22 +836,26 @@ private fun ChartTypeToggle(
                     color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
                             imageVector = icon,
                             contentDescription = label,
                             tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        if (selected) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
             }
@@ -744,8 +864,289 @@ private fun ChartTypeToggle(
 }
 
 @Composable
-fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
-    var selectedBar by remember { mutableStateOf<Triple<String, Double, Int>?>(null) }
+fun ProfitTrendPointChart(
+    data: List<ChartBucket>,
+    rangeLabel: String = "this period"
+) {
+    val semanticColors = StonksThemeTokens.colors
+    val currency = StonksThemeTokens.currencySymbol
+    val gridColor = MaterialTheme.colorScheme.outlineVariant
+    val zeroLineColor = MaterialTheme.colorScheme.outline
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val textColor = MaterialTheme.colorScheme.onSurface
+    val subTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+
+    val hasAnyActivity = remember(data) { data.any { it.transactionCount > 0 } }
+    if (data.isEmpty() || !hasAnyActivity) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(170.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "No paid transactions in $rangeLabel yet.",
+                style = MaterialTheme.typography.bodySmall,
+                color = subTextColor
+            )
+        }
+        return
+    }
+
+    val defaultIdx = remember(data) {
+        data.indexOfLast { it.transactionCount > 0 }.takeIf { it >= 0 } ?: data.lastIndex
+    }
+    var selectedIdx by remember(data) { mutableStateOf(defaultIdx) }
+    val clampedIdx = selectedIdx.coerceIn(0, data.lastIndex)
+    val selectedPoint = data[clampedIdx]
+
+    val values = data.map { it.netProfit }
+    val minVal = minOf(0.0, values.minOrNull() ?: 0.0)
+    val maxVal = maxOf(0.0, values.maxOrNull() ?: 1.0)
+    val range = max(1.0, maxVal - minVal)
+    val periodSum = values.sum()
+    val lineColor = if (periodSum >= 0.0) semanticColors.profit else semanticColors.expense
+
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(data) {
+        progress.snapTo(0f)
+        progress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)
+        )
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 12.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${selectedPoint.detailLabel}  •  ${CalculationUtils.formatCompactSignedCurrency(selectedPoint.netProfit, currency)}",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = when {
+                        selectedPoint.transactionCount == 0 -> subTextColor
+                        selectedPoint.netProfit >= 0 -> semanticColors.profit
+                        else -> semanticColors.expense
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "${selectedPoint.transactionCount} tx",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = subTextColor,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(190.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(56.dp)
+                    .fillMaxHeight()
+                    .padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = CalculationUtils.formatCompactSignedCurrency(maxVal, currency),
+                    fontSize = 9.sp,
+                    color = if (maxVal > 0) semanticColors.profit else subTextColor,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                if (minVal < 0.0 && maxVal > 0.0) {
+                    Text(
+                        text = "${currency}0",
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = subTextColor,
+                        maxLines = 1
+                    )
+                }
+                Text(
+                    text = CalculationUtils.formatCompactSignedCurrency(minVal, currency),
+                    fontSize = 9.sp,
+                    color = if (minVal < 0) semanticColors.expense else subTextColor,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .pointerInput(data) {
+                        detectTapGestures { offset ->
+                            val count = data.size
+                            val idx = if (count <= 1) 0 else ((offset.x / size.width) * (count - 1)).roundToInt().coerceIn(0, count - 1)
+                            selectedIdx = idx
+                        }
+                    }
+                    .pointerInput(data) {
+                        detectDragGestures { change, _ ->
+                            val count = data.size
+                            val idx = if (count <= 1) 0 else ((change.position.x / size.width) * (count - 1)).roundToInt().coerceIn(0, count - 1)
+                            selectedIdx = idx
+                        }
+                    }
+            ) {
+                val padX = 10.dp.toPx()
+                val padY = 12.dp.toPx()
+                val usableW = (size.width - padX * 2).coerceAtLeast(1f)
+                val usableH = (size.height - padY * 2).coerceAtLeast(1f)
+                val zeroY = padY + ((maxVal - 0.0) / range).toFloat() * usableH
+
+                for (i in 0..3) {
+                    val y = padY + usableH * (i / 3f)
+                    drawLine(
+                        color = gridColor.copy(alpha = 0.55f),
+                        start = Offset(0f, y),
+                        end = Offset(size.width, y),
+                        strokeWidth = 1.2f
+                    )
+                }
+                drawLine(
+                    color = zeroLineColor.copy(alpha = 0.75f),
+                    start = Offset(0f, zeroY),
+                    end = Offset(size.width, zeroY),
+                    strokeWidth = 1.6.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(9f, 6f), 0f)
+                )
+
+                val count = data.size
+                val pts = data.mapIndexed { idx, bucket ->
+                    val x = if (count == 1) size.width / 2f else padX + (idx.toFloat() / (count - 1)) * usableW
+                    val animVal = bucket.netProfit * progress.value
+                    val y = padY + ((maxVal - animVal) / range).toFloat() * usableH
+                    Offset(x, y)
+                }
+
+                if (pts.size >= 2) {
+                    val linePath = Path().apply {
+                        moveTo(pts.first().x, pts.first().y)
+                        for (i in 1 until pts.size) {
+                            val prev = pts[i - 1]
+                            val curr = pts[i]
+                            val midX = (prev.x + curr.x) / 2f
+                            cubicTo(midX, prev.y, midX, curr.y, curr.x, curr.y)
+                        }
+                    }
+                    val fillPath = Path().apply {
+                        addPath(linePath)
+                        lineTo(pts.last().x, zeroY)
+                        lineTo(pts.first().x, zeroY)
+                        close()
+                    }
+                    drawPath(
+                        path = fillPath,
+                        brush = Brush.verticalGradient(
+                            colors = listOf(lineColor.copy(alpha = 0.28f), lineColor.copy(alpha = 0.02f)),
+                            startY = padY,
+                            endY = size.height
+                        )
+                    )
+                    drawPath(
+                        path = linePath,
+                        color = lineColor,
+                        style = Stroke(
+                            width = if (count > 16) 2.3.dp.toPx() else 3.dp.toPx(),
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round
+                        )
+                    )
+                }
+
+                val selPt = pts[clampedIdx]
+                drawLine(
+                    color = primaryColor.copy(alpha = 0.5f),
+                    start = Offset(selPt.x, padY),
+                    end = Offset(selPt.x, size.height - padY),
+                    strokeWidth = 1.5.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(7f, 6f), 0f)
+                )
+
+                val dense = count > 14
+                pts.forEachIndexed { idx, pt ->
+                    val bucket = data[idx]
+                    val isSelected = idx == clampedIdx
+                    val isActive = bucket.transactionCount > 0
+                    val nodeColor = when {
+                        !isActive -> subTextColor.copy(alpha = 0.45f)
+                        bucket.netProfit >= 0.0 -> semanticColors.profit
+                        else -> semanticColors.expense
+                    }
+                    if (isSelected) {
+                        drawCircle(color = nodeColor.copy(alpha = 0.25f), radius = 10.5.dp.toPx(), center = pt)
+                        drawCircle(color = nodeColor, radius = 6.dp.toPx(), center = pt)
+                        drawCircle(color = Color.White, radius = 2.8.dp.toPx(), center = pt)
+                    } else if (!dense || isActive) {
+                        val r = if (dense) 3.4.dp.toPx() else 4.2.dp.toPx()
+                        drawCircle(color = nodeColor, radius = r, center = pt)
+                        drawCircle(color = Color.White, radius = r * 0.45f, center = pt)
+                    }
+                }
+            }
+        }
+
+        // X-axis labels (cleanly spaced for Hour / Today / Week / Month / Year / All Time)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 56.dp, top = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            val labelIndices = when {
+                data.size <= 7 -> data.indices.toList()
+                data.size == 12 -> listOf(0, 2, 4, 6, 8, 10, 11)
+                data.size == 24 -> listOf(0, 6, 12, 18, 23)
+                else -> listOf(
+                    0,
+                    data.size / 4,
+                    data.size / 2,
+                    (data.size * 3) / 4,
+                    data.lastIndex
+                ).distinct()
+            }
+            labelIndices.forEach { idx ->
+                Text(
+                    text = data[idx].label,
+                    fontSize = 9.sp,
+                    fontWeight = if (idx == clampedIdx) FontWeight.Bold else FontWeight.Normal,
+                    color = if (idx == clampedIdx) primaryColor else textColor,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun ProfitBarChart(
+    data: List<ChartBucket>,
+    rangeLabel: String = "this period"
+) {
+    val defaultSelected = remember(data) { data.lastOrNull { it.transactionCount > 0 } }
+    var selectedBar by remember(data) { mutableStateOf(defaultSelected) }
     val semanticColors = StonksThemeTokens.colors
     val currency = StonksThemeTokens.currencySymbol
     val gridColor = MaterialTheme.colorScheme.outlineVariant
@@ -755,7 +1156,7 @@ fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
 
     val progress = remember { Animatable(0f) }
     LaunchedEffect(data) {
-        selectedBar = null
+        selectedBar = data.lastOrNull { it.transactionCount > 0 }
         progress.snapTo(0f)
         progress.animateTo(
             targetValue = 1f,
@@ -763,7 +1164,8 @@ fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
         )
     }
 
-    if (data.isEmpty()) {
+    val hasAnyActivity = remember(data) { data.any { it.transactionCount > 0 } }
+    if (data.isEmpty() || !hasAnyActivity) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -771,7 +1173,7 @@ fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = "No transactions in this period yet.",
+                text = "No paid transactions in $rangeLabel yet.",
                 style = MaterialTheme.typography.bodySmall,
                 color = subTextColor
             )
@@ -779,13 +1181,20 @@ fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
         return
     }
 
-    val displayData = data.takeLast(12)
-    val hasNegative = displayData.any { it.second < 0 }
-    val hasPositive = displayData.any { it.second > 0 }
+    val hasNegative = data.any { it.netProfit < 0 }
+    val hasPositive = data.any { it.netProfit > 0 }
     val isSignedChart = hasNegative && hasPositive
-    val maxMagnitude = displayData.maxOfOrNull { abs(it.second) }?.takeIf { it > 0 } ?: 1.0
-    val barWidth = 30.dp
-    val barSpacing = 10.dp
+    val maxMagnitude = data.maxOfOrNull { abs(it.netProfit) }?.takeIf { it > 0 } ?: 1.0
+    val barWidth = when {
+        data.size <= 7 -> 34.dp
+        data.size <= 12 -> 28.dp
+        else -> 22.dp
+    }
+    val barSpacing = when {
+        data.size <= 7 -> 10.dp
+        data.size <= 12 -> 8.dp
+        else -> 6.dp
+    }
     val chartHeight = 200.dp
 
     val scrollState = rememberScrollState()
@@ -800,10 +1209,13 @@ fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
         ) {
             Text(
                 text = selectedBar?.let {
-                    "${it.first}  •  ${CalculationUtils.formatSignedCurrency(it.second, currency)}  •  ${it.third} tx"
+                    "${it.detailLabel}  •  ${CalculationUtils.formatCompactSignedCurrency(it.netProfit, currency)}  •  ${it.transactionCount} tx"
                 } ?: "Tap a bar to inspect period profit",
                 style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selectedBar != null) FontWeight.Bold else FontWeight.Medium,
                 color = if (selectedBar != null) MaterialTheme.colorScheme.primary else subTextColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
             )
         }
@@ -820,14 +1232,38 @@ fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
                 if (isSignedChart) {
-                    Text(text = "+$currency${maxMagnitude.toInt()}", fontSize = 9.sp, color = semanticColors.profit)
-                    Text(text = "${currency}0", fontSize = 9.sp, color = subTextColor, fontWeight = FontWeight.Bold)
-                    Text(text = "-$currency${maxMagnitude.toInt()}", fontSize = 9.sp, color = semanticColors.expense)
+                    Text(
+                        text = CalculationUtils.formatCompactSignedCurrency(maxMagnitude, currency),
+                        fontSize = 9.sp,
+                        color = semanticColors.profit,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Text(
+                        text = "${currency}0",
+                        fontSize = 9.sp,
+                        color = subTextColor,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = CalculationUtils.formatCompactSignedCurrency(-maxMagnitude, currency),
+                        fontSize = 9.sp,
+                        color = semanticColors.expense,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 } else {
-                    val prefix = if (hasNegative) "-$currency" else currency
                     for (i in 3 downTo 0) {
-                        val value = (maxMagnitude / 3) * i
-                        Text(text = "$prefix${value.toInt()}", fontSize = 9.sp, color = subTextColor)
+                        val rawVal = (maxMagnitude / 3) * i
+                        val signedVal = if (hasNegative) -rawVal else rawVal
+                        Text(
+                            text = CalculationUtils.formatCompactCurrency(signedVal, currency),
+                            fontSize = 9.sp,
+                            color = subTextColor,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
             }
@@ -838,7 +1274,7 @@ fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
                     .fillMaxHeight()
                     .horizontalScroll(scrollState)
             ) {
-                val totalWidth = (barWidth + barSpacing) * displayData.size + 8.dp
+                val totalWidth = (barWidth + barSpacing) * data.size + 8.dp
                 Canvas(modifier = Modifier.width(totalWidth).fillMaxHeight()) {
                     val steps = if (isSignedChart) 2 else 3
                     for (i in 0..steps) {
@@ -860,12 +1296,17 @@ fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
                     horizontalArrangement = Arrangement.spacedBy(barSpacing),
                     verticalAlignment = Alignment.Bottom
                 ) {
-                    displayData.forEach { dataPoint ->
-                        val (_, profit, _) = dataPoint
+                    data.forEach { dataPoint ->
+                        val profit = dataPoint.netProfit
+                        val isActive = dataPoint.transactionCount > 0
                         val isSelected = selectedBar == dataPoint
                         val targetFraction = (abs(profit) / maxMagnitude).toFloat()
                         val animatedFraction = (targetFraction * progress.value).coerceIn(0f, 1f)
-                        val baseColor = if (profit >= 0) semanticColors.profit else semanticColors.expense
+                        val baseColor = when {
+                            !isActive -> gridColor.copy(alpha = 0.55f)
+                            profit >= 0 -> semanticColors.profit
+                            else -> semanticColors.expense
+                        }
                         val barColor = if (selectedBar == null || isSelected) baseColor else baseColor.copy(alpha = 0.45f)
 
                         if (isSignedChart) {
@@ -886,11 +1327,11 @@ fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .fillMaxHeight(animatedFraction)
-                                                .defaultMinSize(minHeight = 3.dp)
+                                                .fillMaxHeight(if (isActive) animatedFraction else 0f)
+                                                .defaultMinSize(minHeight = if (isActive) 3.dp else 2.dp)
                                                 .background(
                                                     barColor,
-                                                    RoundedCornerShape(topStart = 7.dp, topEnd = 7.dp)
+                                                    RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp)
                                                 )
                                         )
                                     }
@@ -909,7 +1350,7 @@ fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
                                                 .defaultMinSize(minHeight = 3.dp)
                                                 .background(
                                                     barColor,
-                                                    RoundedCornerShape(bottomStart = 7.dp, bottomEnd = 7.dp)
+                                                    RoundedCornerShape(bottomStart = 6.dp, bottomEnd = 6.dp)
                                                 )
                                         )
                                     }
@@ -927,11 +1368,11 @@ fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .fillMaxHeight(animatedFraction)
-                                        .defaultMinSize(minHeight = 3.dp)
+                                        .fillMaxHeight(if (isActive) animatedFraction else 0f)
+                                        .defaultMinSize(minHeight = if (isActive) 3.dp else 2.dp)
                                         .background(
                                             barColor,
-                                            RoundedCornerShape(topStart = 7.dp, topEnd = 7.dp)
+                                            RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp)
                                         )
                                 )
                             }
@@ -948,12 +1389,20 @@ fun ProfitBarChart(data: List<Triple<String, Double, Int>>) {
                 .horizontalScroll(scrollState),
             horizontalArrangement = Arrangement.spacedBy(barSpacing)
         ) {
-            displayData.forEach { (label, _, _) ->
+            data.forEach { bucket ->
+                val isSelected = selectedBar == bucket
                 Box(
                     modifier = Modifier.width(barWidth),
                     contentAlignment = Alignment.TopCenter
                 ) {
-                    Text(text = label, fontSize = 9.sp, color = textColor, maxLines = 1)
+                    Text(
+                        text = bucket.label,
+                        fontSize = 9.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isSelected) MaterialTheme.colorScheme.primary else textColor,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }
@@ -1030,22 +1479,39 @@ fun CircularProfitChart(revenue: Double, expense: Double) {
                 }
             }
 
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(horizontal = 24.dp)
+            ) {
                 Text(
                     text = "Period Net",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = CalculationUtils.formatCurrency(revenue - expense, currency),
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = if (revenue >= expense) semanticColors.profit else semanticColors.expense
+                    text = CalculationUtils.formatCompactSignedCurrency(revenue - expense, currency),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (revenue >= expense) semanticColors.profit else semanticColors.expense,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
+                if (total > 0.0) {
+                    val revShare = ((revenue / total) * 100.0).roundToInt()
+                    Text(
+                        text = "$revShare% rev",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 
         Spacer(modifier = Modifier.height(14.dp))
+
+        val revPct = if (total > 0.0) ((revenue / total) * 100.0).roundToInt() else 0
+        val expPct = if (total > 0.0) (100 - revPct) else 0
 
         Row(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1068,17 +1534,21 @@ fun CircularProfitChart(revenue: Double, expense: Double) {
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Revenue",
+                            text = if (total > 0.0) "Revenue ($revPct%)" else "Revenue",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
                         )
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = CalculationUtils.formatCurrency(revenue, currency),
+                        text = CalculationUtils.formatCompactCurrency(revenue, currency),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -1099,17 +1569,21 @@ fun CircularProfitChart(revenue: Double, expense: Double) {
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Expenses",
+                            text = if (total > 0.0) "Expenses ($expPct%)" else "Expenses",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
                         )
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = CalculationUtils.formatCurrency(expense, currency),
+                        text = CalculationUtils.formatCompactCurrency(expense, currency),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }

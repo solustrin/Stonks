@@ -5,6 +5,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
@@ -21,11 +22,11 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 
-private val LightColorScheme = lightColorScheme(
-    primary = Emerald600,
+private fun buildLightColorScheme(accent: StonksAccentTheme): ColorScheme = lightColorScheme(
+    primary = accent.lightPrimary,
     onPrimary = Color.White,
-    primaryContainer = Emerald100,
-    onPrimaryContainer = Emerald900,
+    primaryContainer = accent.lightPrimaryContainer,
+    onPrimaryContainer = accent.lightOnPrimaryContainer,
     secondary = Color(0xFF475569),
     onSecondary = Color.White,
     secondaryContainer = LightSurfaceVariant,
@@ -46,11 +47,11 @@ private val LightColorScheme = lightColorScheme(
     onErrorContainer = Color(0xFF991B1B)
 )
 
-private val DarkColorScheme = darkColorScheme(
-    primary = Emerald400,
-    onPrimary = Color(0xFF042218),
-    primaryContainer = Emerald950,
-    onPrimaryContainer = Color(0xFFA7F3D0),
+private fun buildDarkColorScheme(accent: StonksAccentTheme): ColorScheme = darkColorScheme(
+    primary = accent.darkPrimary,
+    onPrimary = accent.darkOnPrimary,
+    primaryContainer = accent.darkPrimaryContainer,
+    onPrimaryContainer = accent.darkOnPrimaryContainer,
     secondary = Color(0xFF94A3B8),
     onSecondary = Color(0xFF0F172A),
     secondaryContainer = DarkSurfaceVariant,
@@ -79,6 +80,7 @@ private val StonksShapes = Shapes(
 )
 
 val LocalCurrencySymbol = staticCompositionLocalOf { "RM" }
+val LocalAccentTheme = staticCompositionLocalOf { StonksAccentTheme.EMERALD }
 
 object StonksThemeTokens {
     val colors: StonksSemanticColors
@@ -90,15 +92,21 @@ object StonksThemeTokens {
         @Composable
         @ReadOnlyComposable
         get() = LocalCurrencySymbol.current
+
+    val accentTheme: StonksAccentTheme
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalAccentTheme.current
 }
 
 @Composable
 fun StonksTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     currencySymbol: String = "RM",
+    accentTheme: StonksAccentTheme = StonksAccentTheme.EMERALD,
     content: @Composable () -> Unit
 ) {
-    val targetScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val targetScheme = if (darkTheme) buildDarkColorScheme(accentTheme) else buildLightColorScheme(accentTheme)
     val semanticColors = if (darkTheme) DarkStonksColors else LightStonksColors
 
     val animSpec = tween<Color>(durationMillis = 280)
@@ -107,8 +115,14 @@ fun StonksTheme(
     val surfaceVariant by animateColorAsState(targetScheme.surfaceVariant, animSpec, label = "theme_surface_var")
     val onBg by animateColorAsState(targetScheme.onBackground, animSpec, label = "theme_on_bg")
     val onSurface by animateColorAsState(targetScheme.onSurface, animSpec, label = "theme_on_surface")
+    val primary by animateColorAsState(targetScheme.primary, animSpec, label = "theme_primary")
+    val primaryContainer by animateColorAsState(targetScheme.primaryContainer, animSpec, label = "theme_primary_container")
+    val onPrimaryContainer by animateColorAsState(targetScheme.onPrimaryContainer, animSpec, label = "theme_on_primary_container")
 
     val colorScheme = targetScheme.copy(
+        primary = primary,
+        primaryContainer = primaryContainer,
+        onPrimaryContainer = onPrimaryContainer,
         background = bg,
         surface = surface,
         surfaceVariant = surfaceVariant,
@@ -134,7 +148,8 @@ fun StonksTheme(
 
     CompositionLocalProvider(
         LocalStonksColors provides semanticColors,
-        LocalCurrencySymbol provides currencySymbol
+        LocalCurrencySymbol provides currencySymbol,
+        LocalAccentTheme provides accentTheme
     ) {
         MaterialTheme(
             colorScheme = colorScheme,

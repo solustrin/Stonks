@@ -1,5 +1,7 @@
 package com.trin.stonks
 
+import com.trin.stonks.data.AllTimeGrouping
+import com.trin.stonks.data.ChartPeriod
 import com.trin.stonks.data.InventoryItem
 import com.trin.stonks.data.InventoryStats
 import com.trin.stonks.data.Transaction
@@ -139,9 +141,18 @@ class StonksUtilsTest {
     @Test
     fun currencyFormatting_handlesSymbolsAndSigns() {
         assertEquals("RM 12.50", CalculationUtils.formatCurrency(12.5, "RM"))
+        assertEquals("RM 12,345.67", CalculationUtils.formatCurrency(12_345.67, "RM"))
         assertEquals("-$ 8.00", CalculationUtils.formatCurrency(-8.0, "$"))
         assertEquals("+S$ 45.25", CalculationUtils.formatSignedCurrency(45.25, "S$"))
         assertEquals("-€ 3.10", CalculationUtils.formatSignedCurrency(-3.1, "€"))
+
+        assertEquals("RM 9,999.50", CalculationUtils.formatCompactCurrency(9_999.50, "RM"))
+        assertEquals("RM 38K", CalculationUtils.formatCompactCurrency(38_000.0, "RM"))
+        assertEquals("RM 29M", CalculationUtils.formatCompactCurrency(29_000_000.0, "RM"))
+        assertEquals("-RM 3.5M", CalculationUtils.formatCompactCurrency(-3_500_000.0, "RM"))
+        assertEquals("RM 1.25B", CalculationUtils.formatCompactCurrency(1_250_000_000.0, "RM"))
+        assertEquals("+RM 26M", CalculationUtils.formatCompactSignedCurrency(26_000_000.0, "RM"))
+        assertEquals("-RM 12.5K", CalculationUtils.formatCompactSignedCurrency(-12_500.0, "RM"))
     }
 
     @Test
@@ -183,6 +194,86 @@ class StonksUtilsTest {
         assertEquals(35.0, summary.expenses, 0.001)
         assertEquals(65.0, summary.netProfit, 0.001)
         assertEquals(2, summary.transactionCount)
+    }
+
+    @Test
+    fun calendarPeriodChartBuckets_enforceExactCalendarWindowsAndAllTimeGrouping() {
+        // Fixed reference: Wednesday, 18 Nov 2026 at 14:35:00 (November has 30 days, Mon of this week = 16 Nov)
+        fun at(year: Int, month: Int, day: Int, hour: Int, minute: Int = 0): Long {
+            return Calendar.getInstance().apply {
+                set(year, month, day, hour, minute, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+        }
+        val now = at(2026, Calendar.NOVEMBER, 18, 14, 35)
+
+        val txs = listOf(
+            // Within THIS hour (14:00 - 14:59 on 18 Nov)
+            Transaction(id = "h1", type = "SALE", itemName = "Latte", amount = 50.0, timestamp = at(2026, Calendar.NOVEMBER, 18, 14, 15)),
+            // Earlier TODAY (10:00 on 18 Nov -> excluded from HOUR, included in DAY/WEEK/MONTH/YEAR/ALL_TIME)
+            Transaction(id = "d1", type = "SALE", itemName = "Cake", amount = 120.0, timestamp = at(2026, Calendar.NOVEMBER, 18, 10, 0)),
+            // Monday of THIS week (16 Nov -> excluded from DAY, included in WEEK Mon slot)
+            Transaction(id = "w1", type = "EXPENSE", itemName = "Beans", amount = 40.0, timestamp = at(2026, Calendar.NOVEMBER, 16, 9, 0)),
+            // Sunday of PREVIOUS week (15 Nov -> excluded from WEEK, included in MONTH day 15)
+            Transaction(id = "m1", type = "SALE", itemName = "Merch", amount = 200.0, timestamp = at(2026, Calendar.NOVEMBER, 15, 18, 0)),
+            // Earlier THIS year (March 2026 -> excluded from MONTH, included in YEAR Mar slot)
+            Transaction(id = "y1", type = "SALE", itemName = "Wholesale", amount = 500.0, timestamp = at(2026, Calendar.MARCH, 5, 12, 0)),
+            // PREVIOUS year (2025 -> excluded from YEAR, included in ALL_TIME)
+            Transaction(id = "a1", type = "SALE", itemName = "Legacy", amount = 1000.0, timestamp = at(2025, Calendar.DECEMBER, 20, 12, 0)),
+            // Pending tx right now -> must NEVER count in realized charts
+            Transaction(id = "p1", type = "SALE", itemName = "Pending", amount = 9999.0, timestamp = now, status = Transaction.STATUS_PENDING)
+        )
+
+        // 1. HOUR: strictly 14:00..14:59 (6 ten-minute slots)
+        val hourBuckets = CalculationUtils.buildPeriodChartBuckets(txs, ChartPeriod.HOUR, nowMillis = now)
+        assertEquals(6, hourBuckets.size)
+        assertEquals("14:00", hourBuckets[0].label)
+        assertEquals("14:10", hourBuckets[1].label)
+        assertEquals(50.0, hourBuckets[1].netProfit, 0.001)
+        assertEquals(50.0, hourBuckets.sumOf { it.netProfit }, 0.001)
+
+        // 2. DAY (Today): strictly 18 Nov 00:00..23:59 (24 hourly slots)
+        val dayBuckets = CalculationUtils.buildPeriodChartBuckets(txs, ChartPeriod.DAY, nowMillis = now)
+        assertEquals(24, dayBuckets.size)
+        assertEquals(120.0, dayBuckets[10].netProfit, 0.001)
+        assertEquals(50.0, dayBuckets[14].netProfit, 0.001)
+        assertEquals(170.0, dayBuckets.sumOf { it.netProfit }, 0.001)
+
+        // 3. WEEK: strictly Mon 16 Nov .. Sun 22 Nov (7 days Mon..Sun)
+        val weekBuckets = CalculationUtils.buildPeriodChartBuckets(txs, ChartPeriod.WEEK, nowMillis = now)
+        assertEquals(listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"), weekBuckets.map { it.label })
+        assertEquals(-40.0, weekBuckets[0].netProfit, 0.001) // Mon 16 Nov
+        assertEquals(170.0, weekBuckets[2].netProfit, 0.001) // Wed 18 Nov
+        assertEquals(130.0, weekBuckets.sumOf { it.netProfit }, 0.001) // Excludes Sun 15 Nov (200.0)
+
+        // 4. MONTH: strictly 1 Nov .. 30 Nov (30 days for November!)
+        val monthBuckets = CalculationUtils.buildPeriodChartBuckets(txs, ChartPeriod.MONTH, nowMillis = now)
+        assertEquals(30, monthBuckets.size)
+        assertEquals("1", monthBuckets.first().label)
+        assertEquals("30", monthBuckets.last().label)
+        assertEquals(200.0, monthBuckets[14].netProfit, 0.001) // Day 15
+        assertEquals(-40.0, monthBuckets[15].netProfit, 0.001) // Day 16
+        assertEquals(170.0, monthBuckets[17].netProfit, 0.001) // Day 18
+        assertEquals(330.0, monthBuckets.sumOf { it.netProfit }, 0.001) // Excludes March 2026
+
+        // 5. YEAR: strictly Jan..Dec 2026 (12 months)
+        val yearBuckets = CalculationUtils.buildPeriodChartBuckets(txs, ChartPeriod.YEAR, nowMillis = now)
+        assertEquals(12, yearBuckets.size)
+        assertEquals("Jan", yearBuckets.first().label)
+        assertEquals("Dec", yearBuckets.last().label)
+        assertEquals(500.0, yearBuckets[2].netProfit, 0.001) // Mar
+        assertEquals(330.0, yearBuckets[10].netProfit, 0.001) // Nov
+        assertEquals(830.0, yearBuckets.sumOf { it.netProfit }, 0.001) // Excludes 2025
+
+        // 6. ALL_TIME: includes 2025 + 2026 grouped cleanly by YEAR or MONTH
+        val allTimeByYear = CalculationUtils.buildPeriodChartBuckets(txs, ChartPeriod.ALL_TIME, AllTimeGrouping.YEAR, nowMillis = now)
+        assertEquals(listOf("2025", "2026"), allTimeByYear.map { it.label })
+        assertEquals(1000.0, allTimeByYear[0].netProfit, 0.001)
+        assertEquals(830.0, allTimeByYear[1].netProfit, 0.001)
+
+        val allTimeByMonth = CalculationUtils.buildPeriodChartBuckets(txs, ChartPeriod.ALL_TIME, AllTimeGrouping.MONTH, nowMillis = now)
+        assertEquals(3, allTimeByMonth.size)
+        assertEquals(1830.0, allTimeByMonth.sumOf { it.netProfit }, 0.001)
     }
 
     @Test

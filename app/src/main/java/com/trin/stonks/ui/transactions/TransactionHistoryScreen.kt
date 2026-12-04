@@ -186,7 +186,7 @@ fun TransactionHistoryScreen(
     }
 
     val filteredNet = remember(filtered) {
-        filtered.sumOf { if (it.type == "SALE") it.amount else -it.amount }
+        filtered.filter { it.isPaid }.sumOf { if (it.type == "SALE") it.amount else -it.amount }
     }
     val hasActiveFilters = filterYear != null || filterMonth != null || filterType != "All" ||
         filterCreator != "All" || filterPayment != "All" || searchQuery.isNotBlank()
@@ -198,141 +198,152 @@ fun TransactionHistoryScreen(
     ) {
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Search, Sort, Filter & Export Row
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("Search item, note, user...") },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search", modifier = Modifier.size(18.dp)) },
-                trailingIcon = if (searchQuery.isNotEmpty()) {
-                    {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(18.dp))
-                        }
-                    }
-                } else null,
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp)
-            )
-            Box {
-                Surface(
-                    onClick = { sortMenuExpanded = true },
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.size(50.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort Transactions")
+        // Full-Width Single-Line Search Bar (never wraps!)
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            placeholder = {
+                Text(
+                    text = "Search item, note, user...",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search", modifier = Modifier.size(18.dp)) },
+            trailingIcon = if (searchQuery.isNotEmpty()) {
+                {
+                    IconButton(onClick = { searchQuery = "" }) {
+                        Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(18.dp))
                     }
                 }
-                DropdownMenu(
-                    expanded = sortMenuExpanded,
-                    onDismissRequest = { sortMenuExpanded = false }
-                ) {
-                    TransactionSortOrder.entries.forEach { order ->
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = order.label,
-                                    fontWeight = if (sortOrder == order) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (sortOrder == order) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                )
-                            },
-                            onClick = { sortOrder = order; sortMenuExpanded = false },
-                            trailingIcon = if (sortOrder == order) {
-                                { Icon(Icons.Default.Check, contentDescription = "Selected", tint = MaterialTheme.colorScheme.primary) }
-                            } else null
-                        )
-                    }
-                }
-            }
-            Surface(
-                onClick = { showFilterDialog = true },
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.size(50.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    BadgedBox(badge = {
-                        val cnt = listOfNotNull(
-                            if (filterYear != null && filterYear != "All") 1 else null,
-                            if (filterMonth != null) 1 else null,
-                            if (filterType != "All") 1 else null,
-                            if (filterCreator != "All") 1 else null,
-                            if (filterPayment != "All") 1 else null
-                        ).sum()
-                        if (cnt > 0) Badge { Text(cnt.toString()) }
-                    }) {
-                        Icon(Icons.Default.FilterList, contentDescription = "Filters")
-                    }
-                }
-            }
-            Surface(
-                onClick = {
-                    if (filtered.isEmpty()) {
-                        scope.launch { snackbarHostState.showSnackbar("No transactions to export") }
-                    } else {
-                        try {
-                            CsvExportUtils.exportAndShareTransactionsCsv(
-                                context = context,
-                                workspaceName = currentWorkspaceName,
-                                transactions = filtered
-                            )
-                        } catch (e: Exception) {
-                            scope.launch { snackbarHostState.showSnackbar("Export failed: ${e.message}") }
-                        }
-                    }
-                },
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.size(50.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.Default.Download, contentDescription = "Export CSV")
-                }
-            }
-        }
+            } else null,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp)
+        )
 
-        // Quick Type Filter Chips & Active Filter Pills
+        // Quick Type Filter Chips + Compact Sort / Filter / CSV Toolbar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
                 .padding(top = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            listOf("All" to "All", "SALE" to "Sales", "EXPENSE" to "Expenses").forEach { (value, label) ->
-                FilterChip(
-                    selected = filterType == value,
-                    onClick = { filterType = value },
-                    label = { Text(label) },
-                    shape = RoundedCornerShape(10.dp),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                listOf("All" to "All", "SALE" to "Sales", "EXPENSE" to "Expenses").forEach { (value, label) ->
+                    FilterChip(
+                        selected = filterType == value,
+                        onClick = { filterType = value },
+                        label = { Text(label, maxLines = 1) },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
                     )
-                )
+                }
+                filterYear?.let { y ->
+                    ActiveFilterPill(label = y, onClear = { filterYear = null })
+                }
+                filterMonth?.let { m ->
+                    ActiveFilterPill(label = monthNames.getOrElse(m - 1) { "?" }, onClear = { filterMonth = null })
+                }
+                if (filterCreator != "All") {
+                    ActiveFilterPill(label = filterCreator, onClear = { filterCreator = "All" })
+                }
+                if (filterPayment != "All") {
+                    ActiveFilterPill(label = filterPayment, onClear = { filterPayment = "All" })
+                }
             }
-            filterYear?.let { y ->
-                ActiveFilterPill(label = y, onClear = { filterYear = null })
-            }
-            filterMonth?.let { m ->
-                ActiveFilterPill(label = monthNames.getOrElse(m - 1) { "?" }, onClear = { filterMonth = null })
-            }
-            if (filterCreator != "All") {
-                ActiveFilterPill(label = filterCreator, onClear = { filterCreator = "All" })
-            }
-            if (filterPayment != "All") {
-                ActiveFilterPill(label = filterPayment, onClear = { filterPayment = "All" })
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box {
+                    Surface(
+                        onClick = { sortMenuExpanded = true },
+                        shape = RoundedCornerShape(11.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort Transactions", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    DropdownMenu(
+                        expanded = sortMenuExpanded,
+                        onDismissRequest = { sortMenuExpanded = false }
+                    ) {
+                        TransactionSortOrder.entries.forEach { order ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = order.label,
+                                        fontWeight = if (sortOrder == order) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (sortOrder == order) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                    )
+                                },
+                                onClick = { sortOrder = order; sortMenuExpanded = false },
+                                trailingIcon = if (sortOrder == order) {
+                                    { Icon(Icons.Default.Check, contentDescription = "Selected", tint = MaterialTheme.colorScheme.primary) }
+                                } else null
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    onClick = { showFilterDialog = true },
+                    shape = RoundedCornerShape(11.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        BadgedBox(badge = {
+                            val cnt = listOfNotNull(
+                                if (filterYear != null && filterYear != "All") 1 else null,
+                                if (filterMonth != null) 1 else null,
+                                if (filterType != "All") 1 else null,
+                                if (filterCreator != "All") 1 else null,
+                                if (filterPayment != "All") 1 else null
+                            ).sum()
+                            if (cnt > 0) Badge { Text(cnt.toString()) }
+                        }) {
+                            Icon(Icons.Default.FilterList, contentDescription = "Filters", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+                Surface(
+                    onClick = {
+                        if (filtered.isEmpty()) {
+                            scope.launch { snackbarHostState.showSnackbar("No transactions to export") }
+                        } else {
+                            try {
+                                CsvExportUtils.exportAndShareTransactionsCsv(
+                                    context = context,
+                                    workspaceName = currentWorkspaceName,
+                                    transactions = filtered
+                                )
+                            } catch (e: Exception) {
+                                scope.launch { snackbarHostState.showSnackbar("Export failed: ${e.message}") }
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(11.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.Download, contentDescription = "Export CSV", modifier = Modifier.size(18.dp))
+                    }
+                }
             }
         }
 
@@ -351,10 +362,12 @@ fun TransactionHistoryScreen(
             )
             if (filtered.isNotEmpty()) {
                 Text(
-                    text = "Net: ${CalculationUtils.formatSignedCurrency(filteredNet, currency)}",
+                    text = "Net: ${CalculationUtils.formatCompactSignedCurrency(filteredNet, currency)}",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
-                    color = if (filteredNet >= 0) semanticColors.profit else semanticColors.expense
+                    color = if (filteredNet >= 0) semanticColors.profit else semanticColors.expense,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
@@ -405,15 +418,32 @@ fun TransactionHistoryScreen(
                                 onEdit = { transactionToEdit = tx },
                                 onDelete = { transactionToDelete = tx },
                                 onDuplicate = { onDuplicateTransaction(tx) },
-                                onCreateInvoice = { onCreateInvoice(listOf(tx)) }
+                                onCreateInvoice = { onCreateInvoice(listOf(tx)) },
+                                onMarkPaid = if (tx.isPending && tx.invoiceNumber.isNotBlank()) {
+                                    {
+                                        viewModel.updateCloudInvoiceStatus(tx.invoiceNumber, "PAID")
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("${tx.invoiceNumber} marked Paid • Added to profit")
+                                        }
+                                    }
+                                } else null
                             )
                         } else {
+                            val invNum = group.firstOrNull { it.isPending && it.invoiceNumber.isNotBlank() }?.invoiceNumber
                             GroupedTransactionCard(
                                 group = group,
                                 onEditItem = { transactionToEdit = it },
                                 onDeleteItem = { transactionToDelete = it },
                                 onDeleteBatch = { batchToDelete = group },
-                                onCreateInvoice = { onCreateInvoice(group) }
+                                onCreateInvoice = { onCreateInvoice(group) },
+                                onMarkPaid = if (invNum != null) {
+                                    {
+                                        viewModel.updateCloudInvoiceStatus(invNum, "PAID")
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("$invNum marked Paid • Added to profit")
+                                        }
+                                    }
+                                } else null
                             )
                         }
                     }
@@ -637,7 +667,8 @@ fun TransactionCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onDuplicate: (() -> Unit)? = null,
-    onCreateInvoice: (() -> Unit)? = null
+    onCreateInvoice: (() -> Unit)? = null,
+    onMarkPaid: (() -> Unit)? = null
 ) {
     val semanticColors = StonksThemeTokens.colors
     val currency = StonksThemeTokens.currencySymbol
@@ -646,114 +677,188 @@ fun TransactionCard(
     val dateFormatter = remember { SimpleDateFormat("dd MMM yy, HH:mm", Locale.getDefault()) }
     val formattedDate = remember(tx.timestamp) { dateFormatter.format(Date(tx.timestamp)) }
     val isSale = tx.type == "SALE"
-    val accentColor = if (isSale) semanticColors.profit else semanticColors.expense
-    val accentBg = if (isSale) semanticColors.profitContainer else semanticColors.expenseContainer
+    val accentColor = when {
+        tx.isPending -> semanticColors.warning
+        isSale -> semanticColors.profit
+        else -> semanticColors.expense
+    }
+    val accentBg = when {
+        tx.isPending -> semanticColors.warningContainer
+        isSale -> semanticColors.profitContainer
+        else -> semanticColors.expenseContainer
+    }
 
     StonksCard(modifier = Modifier.fillMaxWidth()) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(accentBg),
-                contentAlignment = Alignment.Center
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = if (isSale) Icons.AutoMirrored.Filled.TrendingUp else Icons.AutoMirrored.Filled.TrendingDown,
-                    contentDescription = null,
-                    tint = accentColor,
-                    modifier = Modifier.size(20.dp)
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(accentBg),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isSale) Icons.AutoMirrored.Filled.TrendingUp else Icons.AutoMirrored.Filled.TrendingDown,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = tx.itemName,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (tx.affectsStock) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(
+                                imageVector = Icons.Default.Inventory2,
+                                contentDescription = "Stock Synced",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "${tx.createdBy} • ${tx.paymentType}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (tx.quantity > 1) {
+                            "$formattedDate • ${tx.quantity} × ${CalculationUtils.formatCompactCurrency(tx.unitPrice, currency)}"
+                        } else {
+                            formattedDate
+                        },
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (tx.note.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .clickable { showFullNote = true }
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Notes,
+                                contentDescription = "Note",
+                                modifier = Modifier.size(13.dp),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = tx.note.take(55) + if (tx.note.length > 55) "…" else "",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(10.dp))
+
+                Text(
+                    text = "${if (isSale) "+" else "-"}${CalculationUtils.formatCompactCurrency(tx.amount, currency)}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = accentColor,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
-            Spacer(modifier = Modifier.width(12.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = tx.itemName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (tx.affectsStock) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Icon(
-                            imageVector = Icons.Default.Inventory2,
-                            contentDescription = "Stock Synced",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(13.dp)
-                        )
-                    }
-                }
-                Text(
-                    text = "${tx.createdBy} • ${tx.paymentType}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = formattedDate,
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
-                    maxLines = 1
-                )
-                if (tx.quantity > 1) {
-                    Text(
-                        text = "${tx.quantity} × ${CalculationUtils.formatCurrency(tx.unitPrice, currency)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (tx.note.isNotBlank()) {
+            if (tx.isPending || tx.receiptUrl != null || showActions) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .padding(top = 2.dp)
-                            .clickable { showFullNote = true }
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.Notes,
-                            contentDescription = "Note",
-                            modifier = Modifier.size(13.dp),
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = tx.note.take(55) + if (tx.note.length > 55) "…" else "",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        if (tx.isPending) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = semanticColors.warningContainer
+                            ) {
+                                Text(
+                                    text = if (tx.invoiceNumber.isNotBlank()) "PENDING • ${tx.invoiceNumber}" else "PENDING",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = semanticColors.warning,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                            if (onMarkPaid != null) {
+                                Surface(
+                                    onClick = onMarkPaid,
+                                    shape = RoundedCornerShape(50),
+                                    color = semanticColors.profitContainer
+                                ) {
+                                    Text(
+                                        text = "Mark Paid",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = semanticColors.profit,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        } else if (tx.invoiceNumber.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = semanticColors.profitContainer.copy(alpha = 0.7f)
+                            ) {
+                                Text(
+                                    text = "PAID • ${tx.invoiceNumber}",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = semanticColors.profit,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
                     }
-                }
-            }
 
-            Spacer(modifier = Modifier.width(8.dp))
-
-            Column(horizontalAlignment = Alignment.End) {
-                Text(
-                    text = "${if (isSale) "+" else "-"}${CalculationUtils.formatCurrency(tx.amount, currency)}",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = accentColor
-                )
-                if (tx.receiptUrl != null || showActions) {
-                    Row(modifier = Modifier.padding(top = 4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         if (tx.receiptUrl != null) {
                             IconButton(
                                 onClick = { showReceiptViewer = true },
-                                modifier = Modifier.size(28.dp)
+                                modifier = Modifier.size(30.dp)
                             ) {
                                 Icon(
                                     Icons.Default.Receipt,
@@ -764,8 +869,8 @@ fun TransactionCard(
                             }
                         }
                         if (showActions) {
-                            if (onCreateInvoice != null && isSale) {
-                                IconButton(onClick = onCreateInvoice, modifier = Modifier.size(28.dp)) {
+                            if (onCreateInvoice != null && isSale && tx.invoiceNumber.isBlank()) {
+                                IconButton(onClick = onCreateInvoice, modifier = Modifier.size(30.dp)) {
                                     Icon(
                                         Icons.Default.Description,
                                         contentDescription = "Create Invoice",
@@ -775,7 +880,7 @@ fun TransactionCard(
                                 }
                             }
                             if (onDuplicate != null) {
-                                IconButton(onClick = onDuplicate, modifier = Modifier.size(28.dp)) {
+                                IconButton(onClick = onDuplicate, modifier = Modifier.size(30.dp)) {
                                     Icon(
                                         Icons.Default.ContentCopy,
                                         contentDescription = "Duplicate",
@@ -784,7 +889,7 @@ fun TransactionCard(
                                     )
                                 }
                             }
-                            IconButton(onClick = onEdit, modifier = Modifier.size(28.dp)) {
+                            IconButton(onClick = onEdit, modifier = Modifier.size(30.dp)) {
                                 Icon(
                                     Icons.Default.Edit,
                                     contentDescription = "Edit",
@@ -792,7 +897,7 @@ fun TransactionCard(
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
-                            IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
+                            IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
                                 Icon(
                                     Icons.Default.Delete,
                                     contentDescription = "Delete",
@@ -833,15 +938,25 @@ fun GroupedTransactionCard(
     onEditItem: (Transaction) -> Unit,
     onDeleteItem: (Transaction) -> Unit,
     onDeleteBatch: (() -> Unit)? = null,
-    onCreateInvoice: (() -> Unit)? = null
+    onCreateInvoice: (() -> Unit)? = null,
+    onMarkPaid: (() -> Unit)? = null
 ) {
     val semanticColors = StonksThemeTokens.colors
     val currency = StonksThemeTokens.currencySymbol
     val first = group.first()
+    val isPendingGroup = group.any { it.isPending }
     val totalAmount = group.sumOf { it.amount }
     val isSale = first.type == "SALE"
-    val accentColor = if (isSale) semanticColors.profit else semanticColors.expense
-    val accentBg = if (isSale) semanticColors.profitContainer else semanticColors.expenseContainer
+    val accentColor = when {
+        isPendingGroup -> semanticColors.warning
+        isSale -> semanticColors.profit
+        else -> semanticColors.expense
+    }
+    val accentBg = when {
+        isPendingGroup -> semanticColors.warningContainer
+        isSale -> semanticColors.profitContainer
+        else -> semanticColors.expenseContainer
+    }
     val creator = first.createdBy
     val paymentType = first.paymentType
     val dateFormatter = remember { SimpleDateFormat("dd MMM yy, HH:mm", Locale.getDefault()) }
@@ -896,20 +1011,26 @@ fun GroupedTransactionCard(
                     Text(
                         text = "$creator • $paymentType",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = date,
                         fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                        maxLines = 1
                     )
                 }
+                Spacer(modifier = Modifier.width(8.dp))
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = "${if (isSale) "+" else "-"}${CalculationUtils.formatCurrency(totalAmount, currency)}",
+                        text = "${if (isSale) "+" else "-"}${CalculationUtils.formatCompactCurrency(totalAmount, currency)}",
                         style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = accentColor
+                        fontWeight = FontWeight.ExtraBold,
+                        color = accentColor,
+                        maxLines = 1,
+                        softWrap = false
                     )
                     Row(modifier = Modifier.padding(top = 4.dp)) {
                         if (first.receiptUrl != null) {
@@ -953,6 +1074,47 @@ fun GroupedTransactionCard(
                                     tint = MaterialTheme.colorScheme.error
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            if (isPendingGroup) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = semanticColors.warningContainer
+                    ) {
+                        Text(
+                            text = if (first.invoiceNumber.isNotBlank()) "PENDING • ${first.invoiceNumber}" else "PENDING",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = semanticColors.warning,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    if (onMarkPaid != null) {
+                        Surface(
+                            onClick = onMarkPaid,
+                            shape = RoundedCornerShape(50),
+                            color = semanticColors.profitContainer
+                        ) {
+                            Text(
+                                text = "Mark Paid",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = semanticColors.profit,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                            )
                         }
                     }
                 }

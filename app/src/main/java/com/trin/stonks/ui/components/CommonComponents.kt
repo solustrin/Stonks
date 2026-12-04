@@ -153,6 +153,7 @@ fun AnimatedCurrencyText(
     currencySymbol: String,
     modifier: Modifier = Modifier,
     signed: Boolean = false,
+    compact: Boolean = false,
     fontSize: TextUnit = 24.sp,
     fontWeight: FontWeight = FontWeight.Bold,
     color: Color = MaterialTheme.colorScheme.onSurface
@@ -162,10 +163,18 @@ fun AnimatedCurrencyText(
         animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
         label = "animated_currency"
     )
-    val display = if (signed) {
-        CalculationUtils.formatSignedCurrency(animatedAmount.toDouble(), currencySymbol)
+    val effectiveAmount = if (
+        kotlin.math.abs(animatedAmount.toDouble() - amount) <= kotlin.math.max(0.01, kotlin.math.abs(amount) * 0.0005)
+    ) {
+        amount
     } else {
-        CalculationUtils.formatCurrency(animatedAmount.toDouble(), currencySymbol)
+        animatedAmount.toDouble()
+    }
+    val display = when {
+        compact && signed -> CalculationUtils.formatCompactSignedCurrency(effectiveAmount, currencySymbol)
+        compact -> CalculationUtils.formatCompactCurrency(effectiveAmount, currencySymbol)
+        signed -> CalculationUtils.formatSignedCurrency(effectiveAmount, currencySymbol)
+        else -> CalculationUtils.formatCurrency(effectiveAmount, currencySymbol)
     }
     Text(
         text = display,
@@ -174,6 +183,7 @@ fun AnimatedCurrencyText(
         letterSpacing = (-0.4).sp,
         color = color,
         maxLines = 1,
+        softWrap = false,
         overflow = TextOverflow.Ellipsis,
         modifier = modifier
     )
@@ -207,6 +217,7 @@ fun SectionHeader(
             }
         }
         if (action != null) {
+            Spacer(modifier = Modifier.width(10.dp))
             action()
         }
     }

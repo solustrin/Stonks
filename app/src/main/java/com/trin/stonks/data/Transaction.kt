@@ -13,5 +13,18 @@ data class Transaction(
     val timestamp: Long = System.currentTimeMillis(),
     val batchId: String = "",
     val note: String = "",
-    val affectsStock: Boolean = false
-)
+    val affectsStock: Boolean = false,
+    val status: String = STATUS_PAID,
+    val invoiceNumber: String = ""
+) {
+    val isPending: Boolean
+        get() = status.equals(STATUS_PENDING, ignoreCase = true)
+
+    val isPaid: Boolean
+        get() = !isPending
+
+    companion object {
+        const val STATUS_PAID = "PAID"
+        const val STATUS_PENDING = "PENDING"
+    }
+}

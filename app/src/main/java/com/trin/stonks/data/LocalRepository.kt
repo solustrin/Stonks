@@ -3,6 +3,8 @@ package com.trin.stonks.data
 import android.content.Context
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
+import com.trin.stonks.utils.AndroidKeystoreDataCipher
+import com.trin.stonks.utils.DataCipher
 import com.trin.stonks.utils.LocalReceiptStorage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -31,7 +33,8 @@ data class LocalDatabaseSnapshot(
 
 class LocalRepository(
     private val dbFile: File,
-    private val receiptDir: File
+    private val receiptDir: File,
+    private val cipher: DataCipher? = null
 ) : StonksRepository {
 
     companion object {
@@ -40,7 +43,7 @@ class LocalRepository(
         fun create(context: Context): LocalRepository {
             val dbFile = File(context.filesDir, DB_FILE_NAME)
             val receiptDir = LocalReceiptStorage.getReceiptDir(context)
-            return LocalRepository(dbFile, receiptDir)
+            return LocalRepository(dbFile, receiptDir, AndroidKeystoreDataCipher.getInstance())
         }
     }
 
@@ -56,9 +59,18 @@ class LocalRepository(
     private fun loadSnapshot(): LocalDatabaseSnapshot {
         if (!dbFile.exists()) return LocalDatabaseSnapshot()
         return try {
-            val raw = dbFile.readText()
+            val diskBytes = dbFile.readBytes()
+            if (diskBytes.isEmpty()) return LocalDatabaseSnapshot()
+            val wasPlaintext = cipher != null && !cipher.isEncrypted(diskBytes)
+            val plainBytes = cipher?.decryptIfEncrypted(diskBytes) ?: diskBytes
+            val raw = String(plainBytes, Charsets.UTF_8)
             if (raw.isBlank()) return LocalDatabaseSnapshot()
-            gson.fromJson(raw, LocalDatabaseSnapshot::class.java) ?: LocalDatabaseSnapshot()
+            val parsed = gson.fromJson(raw, LocalDatabaseSnapshot::class.java) ?: LocalDatabaseSnapshot()
+            // Transparently migrate legacy plaintext DB to AES-256-GCM at rest
+            if (wasPlaintext) {
+                persistSnapshot(parsed)
+            }
+            parsed
         } catch (_: Exception) {
             LocalDatabaseSnapshot()
         }
@@ -67,10 +79,12 @@ class LocalRepository(
     private fun persistSnapshot(snapshot: LocalDatabaseSnapshot) {
         try {
             dbFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
+            val plainBytes = gson.toJson(snapshot).toByteArray(Charsets.UTF_8)
+            val bytesToWrite = cipher?.encrypt(plainBytes) ?: plainBytes
             val tempFile = File(dbFile.parentFile, "${dbFile.name}.tmp")
-            tempFile.writeText(gson.toJson(snapshot))
+            tempFile.writeBytes(bytesToWrite)
             if (!tempFile.renameTo(dbFile)) {
-                dbFile.writeText(gson.toJson(snapshot))
+                dbFile.writeBytes(bytesToWrite)
                 tempFile.delete()
             }
         } catch (_: Exception) {
@@ -163,7 +177,7 @@ class LocalRepository(
 
     override suspend fun uploadReceipt(imageBytes: ByteArray): String? {
         return withContext(Dispatchers.IO) {
-            LocalReceiptStorage.saveReceiptBytes(receiptDir, imageBytes)
+            LocalReceiptStorage.saveReceiptBytes(receiptDir, imageBytes, cipher)
         }
     }
 
@@ -241,6 +255,30 @@ class LocalRepository(
             ws.copy(transactions = ws.transactions.filterNot { it.id == id })
         }
         cleanupReceiptIfUnreferenced(removedReceipt)
+    }
+
+    override suspend fun updateTransactionsStatusByInvoice(invoiceNumber: String, status: String) {
+        if (invoiceNumber.isBlank()) return
+        updateCurrentWorkspace { ws ->
+            ws.copy(transactions = ws.transactions.map { tx ->
+                if (tx.invoiceNumber.equals(invoiceNumber, ignoreCase = true)) {
+                    tx.copy(status = status)
+                } else tx
+            })
+        }
+    }
+
+    override suspend fun deletePendingTransactionsByInvoice(invoiceNumber: String): List<Transaction> {
+        if (invoiceNumber.isBlank()) return emptyList()
+        val removed = mutableListOf<Transaction>()
+        updateCurrentWorkspace { ws ->
+            val (toRemove, toKeep) = ws.transactions.partition { tx ->
+                tx.invoiceNumber.equals(invoiceNumber, ignoreCase = true) && tx.isPending
+            }
+            removed.addAll(toRemove)
+            ws.copy(transactions = toKeep)
+        }
+        return removed
     }
 
     private fun cleanupReceiptIfUnreferenced(ref: String?) {

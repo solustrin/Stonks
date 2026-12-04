@@ -1,6 +1,7 @@
 package com.trin.stonks.data
 
 import com.google.firebase.firestore.*
+import com.trin.stonks.utils.DataCipher
 import com.trin.stonks.utils.LocalReceiptStorage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -33,7 +34,8 @@ class CloudRepository(
     private val db: FirebaseFirestore,
     override var imgbbKey: String,
     override var receiptStorageMode: ReceiptStorageMode = if (imgbbKey.isNotBlank()) ReceiptStorageMode.IMGBB else ReceiptStorageMode.LOCAL,
-    private val localReceiptDir: File? = null
+    private val localReceiptDir: File? = null,
+    private val receiptCipher: DataCipher? = null
 ) : StonksRepository {
     override val storageMode: StorageMode = StorageMode.CLOUD
 
@@ -105,14 +107,14 @@ class CloudRepository(
     override suspend fun uploadReceipt(imageBytes: ByteArray): String? {
         if (receiptStorageMode == ReceiptStorageMode.LOCAL && localReceiptDir != null) {
             return withContext(Dispatchers.IO) {
-                LocalReceiptStorage.saveReceiptBytes(localReceiptDir, imageBytes)
+                LocalReceiptStorage.saveReceiptBytes(localReceiptDir, imageBytes, receiptCipher)
             }
         }
         val key = imgbbKey.trim()
         if (key.isBlank()) {
             return if (localReceiptDir != null) {
                 withContext(Dispatchers.IO) {
-                    LocalReceiptStorage.saveReceiptBytes(localReceiptDir, imageBytes)
+                    LocalReceiptStorage.saveReceiptBytes(localReceiptDir, imageBytes, receiptCipher)
                 }
             } else null
         }
@@ -293,7 +295,9 @@ class CloudRepository(
                             doc.getLong("timestamp") ?: 0L,
                             doc.getString("batchId") ?: "",
                             doc.getString("note") ?: "",
-                            doc.getBoolean("affectsStock") ?: false
+                            doc.getBoolean("affectsStock") ?: false,
+                            doc.getString("status") ?: Transaction.STATUS_PAID,
+                            doc.getString("invoiceNumber") ?: ""
                         )
                     })
                 }
@@ -307,6 +311,47 @@ class CloudRepository(
 
     override fun delete(id: String) {
         transactionsRef().document(id).delete()
+    }
+
+    override suspend fun updateTransactionsStatusByInvoice(invoiceNumber: String, status: String) {
+        if (invoiceNumber.isBlank()) return
+        val snap = transactionsRef().whereEqualTo("invoiceNumber", invoiceNumber).get().await()
+        if (snap.isEmpty) return
+        val batch = db.batch()
+        snap.documents.forEach { doc -> batch.update(doc.reference, "status", status) }
+        batch.commit().await()
+    }
+
+    override suspend fun deletePendingTransactionsByInvoice(invoiceNumber: String): List<Transaction> {
+        if (invoiceNumber.isBlank()) return emptyList()
+        val snap = transactionsRef().whereEqualTo("invoiceNumber", invoiceNumber).get().await()
+        val pendingDocs = snap.documents.filter {
+            (it.getString("status") ?: Transaction.STATUS_PAID).equals(Transaction.STATUS_PENDING, ignoreCase = true)
+        }
+        if (pendingDocs.isEmpty()) return emptyList()
+        val removed = pendingDocs.map { doc ->
+            Transaction(
+                id = doc.id,
+                type = doc.getString("type") ?: "SALE",
+                itemName = doc.getString("itemName") ?: "",
+                amount = doc.getDouble("amount") ?: 0.0,
+                quantity = doc.getLong("quantity")?.toInt() ?: 1,
+                unitPrice = doc.getDouble("unitPrice") ?: 0.0,
+                createdBy = doc.getString("createdBy") ?: "Owner",
+                paymentType = doc.getString("paymentType") ?: "Cash",
+                receiptUrl = doc.getString("receiptUrl"),
+                timestamp = doc.getLong("timestamp") ?: 0L,
+                batchId = doc.getString("batchId") ?: "",
+                note = doc.getString("note") ?: "",
+                affectsStock = doc.getBoolean("affectsStock") ?: false,
+                status = Transaction.STATUS_PENDING,
+                invoiceNumber = invoiceNumber
+            )
+        }
+        val batch = db.batch()
+        pendingDocs.forEach { doc -> batch.delete(doc.reference) }
+        batch.commit().await()
+        return removed
     }
 
     override fun getInventoryFlow(): Flow<List<InventoryItem>> = callbackFlow {
@@ -372,7 +417,9 @@ class CloudRepository(
     }
 
     override fun deleteProfile(name: String): Boolean {
-        profilesRef().document(name).delete()
+        val clean = name.trim()
+        if (clean.isBlank()) return false
+        profilesRef().document(clean).delete()
         return true
     }
 
@@ -391,7 +438,9 @@ class CloudRepository(
     }
 
     override fun deletePaymentType(name: String): Boolean {
-        paymentTypesRef().document(name).delete()
+        val clean = name.trim()
+        if (clean.isBlank()) return false
+        paymentTypesRef().document(clean).delete()
         return true
     }
 }

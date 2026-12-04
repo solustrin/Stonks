@@ -3,5 +3,6 @@
     <cache-path name="camera_images" path="camera_images/" />
     <cache-path name="invoices" path="invoices/" />
     <cache-path name="exports" path="exports/" />
+    <cache-path name="shared_receipts" path="shared_receipts/" />
     <files-path name="stonks_receipts" path="stonks_receipts/" />
 </paths>

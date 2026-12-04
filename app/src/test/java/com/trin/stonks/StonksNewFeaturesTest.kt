@@ -1,8 +1,14 @@
 package com.trin.stonks
 
+import com.trin.stonks.data.CloudInvoice
+import com.trin.stonks.data.CloudInvoiceItem
 import com.trin.stonks.data.LocalRepository
 import com.trin.stonks.data.StorageMode
 import com.trin.stonks.data.Transaction
+import com.trin.stonks.ui.theme.StonksAccentTheme
+import com.trin.stonks.utils.AesGcmDataCipher
+import com.trin.stonks.utils.BackupEncryptionUtils
+import com.trin.stonks.utils.CalculationUtils
 import com.trin.stonks.utils.LocalReceiptStorage
 import com.trin.stonks.utils.StonksAppSettings
 import com.trin.stonks.utils.TaxBracket
@@ -20,6 +26,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.util.Calendar
+import javax.crypto.KeyGenerator
 
 class StonksNewFeaturesTest {
 
@@ -271,5 +278,192 @@ class StonksNewFeaturesTest {
         assertTrue(defaultSettings.stockWarningsEnabled)
         val disabled = defaultSettings.copy(stockWarningsEnabled = false)
         assertFalse(disabled.stockWarningsEnabled)
+    }
+
+    @Test
+    fun localRepository_encryptsDatabaseAndReceiptsAtRestAndMigratesLegacyPlaintext() = runBlocking {
+        val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val cipher = AesGcmDataCipher { key }
+
+        val dbFile = File(tempFolder.root, "encrypted_db.json")
+        val receiptDir = File(tempFolder.root, "enc_receipts")
+
+        // 1. Seed legacy plaintext DB first
+        val legacyRepo = LocalRepository(dbFile, receiptDir, cipher = null)
+        val wsId = legacyRepo.createWorkspace("Secret Shop", "Owner", "Cash")
+        legacyRepo.currentWorkspaceId = wsId
+        legacyRepo.insert(Transaction(id = "t1", type = "SALE", itemName = "Confidential Item", amount = 999.0))
+        assertTrue(dbFile.readText().contains("Confidential Item"))
+        assertFalse(cipher.isEncrypted(dbFile.readBytes()))
+
+        // 2. Re-open with AES-256-GCM cipher -> migrates to encrypted format automatically
+        val encryptedRepo = LocalRepository(dbFile, receiptDir, cipher = cipher)
+        encryptedRepo.currentWorkspaceId = wsId
+        assertEquals(1, encryptedRepo.getAllTransactions().first().size)
+        assertEquals("Confidential Item", encryptedRepo.getAllTransactions().first().first().itemName)
+
+        // Verify disk file is now encrypted ciphertext with zero plaintext leakage
+        val diskBytes = dbFile.readBytes()
+        assertTrue(cipher.isEncrypted(diskBytes))
+        assertFalse(String(diskBytes, Charsets.UTF_8).contains("Confidential Item"))
+
+        // 3. Verify local receipt photo bytes are encrypted at rest and round-trip cleanly
+        val rawJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 10, 20, 30, 40, 50)
+        val ref = encryptedRepo.uploadReceipt(rawJpeg)
+        assertNotNull(ref)
+        val storedFile = LocalReceiptStorage.resolveLocalFile(receiptDir, ref!!)
+        assertNotNull(storedFile)
+        assertTrue(cipher.isEncrypted(storedFile!!.readBytes()))
+        val decryptedReceipt = LocalReceiptStorage.readReceiptBytes(receiptDir, ref, cipher)
+        assertNotNull(decryptedReceipt)
+        assertEquals(rawJpeg.toList(), decryptedReceipt!!.toList())
+    }
+
+    @Test
+    fun backupEncryption_roundTripsWithPassphraseAndRejectsWrongPassphrase() {
+        val sampleJson = """{"version":1,"workspaces":[{"id":"w1","name":"Encrypted Shop"}]}"""
+        val encrypted = BackupEncryptionUtils.encryptBackup(sampleJson, "SuperSecret#2026")
+
+        assertTrue(BackupEncryptionUtils.isEncryptedBackup(encrypted))
+        assertFalse(encrypted.contains("Encrypted Shop"))
+
+        val ok = BackupEncryptionUtils.decryptBackup(encrypted, "SuperSecret#2026")
+        assertTrue(ok.isSuccess)
+        assertEquals(sampleJson, ok.getOrNull())
+
+        val bad = BackupEncryptionUtils.decryptBackup(encrypted, "WrongPassword")
+        assertTrue(bad.isFailure)
+    }
+
+    @Test
+    fun accentTheme_parsesIdsAndDefaultsToEmerald() {
+        assertEquals(StonksAccentTheme.EMERALD, StonksAppSettings().accentTheme)
+        assertEquals(StonksAccentTheme.BLUE, StonksAccentTheme.fromId("blue"))
+        assertEquals(StonksAccentTheme.PURPLE, StonksAccentTheme.fromId("PURPLE"))
+        assertEquals(StonksAccentTheme.ROSE, StonksAccentTheme.fromId("rose"))
+        assertEquals(StonksAccentTheme.AMBER, StonksAccentTheme.fromId("amber"))
+        assertEquals(StonksAccentTheme.EMERALD, StonksAccentTheme.fromId("unknown"))
+        assertEquals(5, StonksAccentTheme.entries.map { it.launcherAliasSuffix }.distinct().size)
+    }
+
+    @Test
+    fun pendingInvoiceTransactions_excludedFromTaxUntilMarkedPaid() = runBlocking {
+        val dbFile = File(tempFolder.root, "pending_inv.json")
+        val receiptDir = File(tempFolder.root, "pending_receipts")
+        val repo = LocalRepository(dbFile, receiptDir)
+        val wsId = repo.createWorkspace("Studio", "Owner", "Bank Transfer")
+        repo.currentWorkspaceId = wsId
+
+        val paidSale = Transaction(
+            id = "p1",
+            type = "SALE",
+            itemName = "Paid Service",
+            amount = 1000.0,
+            status = Transaction.STATUS_PAID
+        )
+        val pendingSale = Transaction(
+            id = "p2",
+            type = "SALE",
+            itemName = "Unpaid Invoice Item",
+            amount = 5000.0,
+            status = Transaction.STATUS_PENDING,
+            invoiceNumber = "INV-0001"
+        )
+        repo.insert(paidSale)
+        repo.insert(pendingSale)
+
+        val beforePaid = TaxCalculatorUtils.calculateIncomeTax(
+            transactions = repo.getAllTransactions().first(),
+            mode = TaxRateMode.FLAT,
+            flatRatePercent = 10.0
+        )
+        assertEquals(1000.0, beforePaid.includedSales, 0.001)
+        assertEquals(100.0, beforePaid.estimatedTax, 0.001)
+
+        // Marking INV-0001 Paid immediately unlocks the pending sale into realized sales & tax
+        repo.updateTransactionsStatusByInvoice("INV-0001", Transaction.STATUS_PAID)
+        val afterPaid = TaxCalculatorUtils.calculateIncomeTax(
+            transactions = repo.getAllTransactions().first(),
+            mode = TaxRateMode.FLAT,
+            flatRatePercent = 10.0
+        )
+        assertEquals(6000.0, afterPaid.includedSales, 0.001)
+        assertEquals(600.0, afterPaid.estimatedTax, 0.001)
+    }
+
+    @Test
+    fun pendingInvoiceEdit_replacesPendingLedgerEntriesAndReconcilesReservedStock() = runBlocking {
+        val dbFile = File(tempFolder.root, "inv_edit_db.json")
+        val receiptDir = File(tempFolder.root, "inv_edit_receipts")
+        val repo = LocalRepository(dbFile, receiptDir)
+        val wsId = repo.createWorkspace("Roastery", "Owner", "Invoice")
+        repo.currentWorkspaceId = wsId
+
+        repo.addInventoryItem("Matcha Latte Kit", 48.0, 20)
+        val skuId = repo.getInventoryItemIdByName("Matcha Latte Kit")
+        assertNotNull(skuId)
+
+        // Initial unpaid invoice reserves 5 units (stock: 20 -> 15)
+        val initialInvoice = CloudInvoice(
+            invoiceNumber = "INV-0099",
+            clientName = "Nadia Studio",
+            totalDue = 240.0,
+            items = listOf(CloudInvoiceItem("Matcha Latte Kit", 5, 48.0)),
+            status = "UNPAID"
+        )
+        repo.saveInvoiceToCloud(initialInvoice)
+        repo.insert(
+            Transaction(
+                type = "SALE",
+                itemName = "Matcha Latte Kit",
+                amount = 240.0,
+                quantity = 5,
+                unitPrice = 48.0,
+                createdBy = "Owner",
+                paymentType = "Invoice",
+                affectsStock = true,
+                status = Transaction.STATUS_PENDING,
+                invoiceNumber = "INV-0099"
+            )
+        )
+        repo.adjustStock(skuId!!, CalculationUtils.calculateStockDelta("SALE", 5))
+        assertEquals(15, repo.getInventoryFlow().first().first().currentStock)
+
+        // Editing INV-0099 from 5 -> 8 units reverses the old -5 and applies -8 (stock: 20 -> 12)
+        val removed = repo.deletePendingTransactionsByInvoice("INV-0099")
+        assertEquals(1, removed.size)
+        removed.forEach { tx ->
+            if (tx.affectsStock) {
+                repo.adjustStock(skuId, -CalculationUtils.calculateStockDelta(tx.type, tx.quantity))
+            }
+        }
+        assertEquals(20, repo.getInventoryFlow().first().first().currentStock)
+
+        val editedInvoice = initialInvoice.copy(
+            totalDue = 384.0,
+            items = listOf(CloudInvoiceItem("Matcha Latte Kit", 8, 48.0))
+        )
+        repo.saveInvoiceToCloud(editedInvoice)
+        repo.insert(
+            Transaction(
+                type = "SALE",
+                itemName = "Matcha Latte Kit",
+                amount = 384.0,
+                quantity = 8,
+                unitPrice = 48.0,
+                createdBy = removed.first().createdBy,
+                paymentType = removed.first().paymentType,
+                affectsStock = true,
+                status = Transaction.STATUS_PENDING,
+                invoiceNumber = "INV-0099"
+            )
+        )
+        repo.adjustStock(skuId, CalculationUtils.calculateStockDelta("SALE", 8))
+
+        assertEquals(12, repo.getInventoryFlow().first().first().currentStock)
+        val txs = repo.getAllTransactions().first()
+        assertEquals(1, txs.size)
+        assertEquals(384.0, txs.first().amount, 0.001)
+        assertEquals(8, txs.first().quantity)
     }
 }

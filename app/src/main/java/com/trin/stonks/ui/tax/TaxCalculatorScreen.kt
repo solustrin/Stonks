@@ -134,9 +134,10 @@ fun TaxCalculatorScreen(
     var selectionViewMode by remember { mutableStateOf(SelectionViewMode.BY_PRODUCT) }
     var searchQuery by remember { mutableStateOf("") }
     var typeFilter by remember { mutableStateOf("ALL") } // ALL, SALE, EXPENSE
-    var configExpanded by remember { mutableStateOf(true) }
-    var bracketsBreakdownExpanded by remember { mutableStateOf(true) }
-    var productImpactExpanded by remember { mutableStateOf(true) }
+    var configExpanded by remember { mutableStateOf(false) }
+    var bracketsBreakdownExpanded by remember { mutableStateOf(false) }
+    var productImpactExpanded by remember { mutableStateOf(false) }
+    var selectionExpanded by remember { mutableStateOf(false) }
 
     val dateFormatter = remember { SimpleDateFormat("dd MMM yy", Locale.getDefault()) }
 
@@ -341,6 +342,7 @@ fun TaxCalculatorScreen(
                     AnimatedCurrencyText(
                         amount = summary.estimatedTax,
                         currencySymbol = currency,
+                        compact = kotlin.math.abs(summary.estimatedTax) >= 1_000_000.0,
                         fontSize = 34.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = if (summary.estimatedTax > 0.0) semanticColors.warning else semanticColors.profit
@@ -348,13 +350,13 @@ fun TaxCalculatorScreen(
 
                     val statusHint = when {
                         summary.includedSales == 0.0 && summary.otherIncomeApplied == 0.0 ->
-                            "Select sales below or enter other annual income to estimate tax."
+                            "Record paid sales or enter other income in Tax Rules to estimate tax."
                         summary.chargeableIncome <= 0.0 ->
-                            "No chargeable income — deductible expenses & reliefs cover your income."
+                            "No chargeable income — deductions cover your sales."
                         summary.estimatedTax == 0.0 && summary.taxFreeThreshold > 0.0 ->
-                            "0% tax-free tier: Under ${bracketPreset.label}, the first ${CalculationUtils.formatCurrency(summary.taxFreeThreshold, currency)} is taxed at 0% (${CalculationUtils.formatCurrency(summary.remainingBeforeTaxable, currency)} left before the next tier)."
+                            "0% tax-free tier (${CalculationUtils.formatCompactCurrency(summary.remainingBeforeTaxable, currency)} left before next tier)."
                         summary.estimatedTax > 0.0 ->
-                            "Current top bracket: ${String.format(Locale.US, "%.1f", summary.marginalTaxRate)}% marginal rate"
+                            "Top bracket: ${String.format(Locale.US, "%.1f", summary.marginalTaxRate)}% marginal rate • $modeLabel"
                         else -> null
                     }
                     if (statusHint != null) {
@@ -388,20 +390,20 @@ fun TaxCalculatorScreen(
 
                     TaxLineRow(
                         label = "Included Sales (${summary.includedSaleCount}/${summary.totalSaleCount})",
-                        value = CalculationUtils.formatCurrency(summary.includedSales, currency),
+                        value = CalculationUtils.formatCompactCurrency(summary.includedSales, currency),
                         valueColor = semanticColors.profit
                     )
                     if (summary.otherIncomeApplied > 0.0) {
                         TaxLineRow(
                             label = "Other Annual Income",
-                            value = "+${CalculationUtils.formatCurrency(summary.otherIncomeApplied, currency)}",
+                            value = "+${CalculationUtils.formatCompactCurrency(summary.otherIncomeApplied, currency)}",
                             valueColor = semanticColors.profit
                         )
                     }
                     if (summary.excludedSales > 0.0) {
                         TaxLineRow(
                             label = "Excluded Sales (not counted)",
-                            value = CalculationUtils.formatCurrency(summary.excludedSales, currency),
+                            value = CalculationUtils.formatCompactCurrency(summary.excludedSales, currency),
                             valueColor = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -412,16 +414,16 @@ fun TaxCalculatorScreen(
                             "Expenses (not deducted)"
                         },
                         value = if (deductExpenses) {
-                            "-${CalculationUtils.formatCurrency(summary.deductibleExpensesApplied, currency)}"
+                            "-${CalculationUtils.formatCompactCurrency(summary.deductibleExpensesApplied, currency)}"
                         } else {
-                            CalculationUtils.formatCurrency(0.0, currency)
+                            CalculationUtils.formatCompactCurrency(0.0, currency)
                         },
                         valueColor = if (deductExpenses) semanticColors.expense else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     if (summary.reliefsApplied > 0.0) {
                         TaxLineRow(
                             label = "Additional Reliefs",
-                            value = "-${CalculationUtils.formatCurrency(summary.reliefsApplied, currency)}",
+                            value = "-${CalculationUtils.formatCompactCurrency(summary.reliefsApplied, currency)}",
                             valueColor = semanticColors.info
                         )
                     }
@@ -438,13 +440,13 @@ fun TaxCalculatorScreen(
                         ) {
                             TaxLineRow(
                                 label = "Chargeable Income",
-                                value = CalculationUtils.formatCurrency(summary.chargeableIncome, currency),
+                                value = CalculationUtils.formatCompactCurrency(summary.chargeableIncome, currency),
                                 valueColor = MaterialTheme.colorScheme.onSurface,
                                 bold = true
                             )
                             TaxLineRow(
                                 label = "After-Tax Net Profit",
-                                value = CalculationUtils.formatSignedCurrency(summary.afterTaxProfit, currency),
+                                value = CalculationUtils.formatCompactSignedCurrency(summary.afterTaxProfit, currency),
                                 valueColor = if (summary.afterTaxProfit >= 0.0) semanticColors.profit else semanticColors.expense,
                                 bold = true
                             )
@@ -851,134 +853,149 @@ fun TaxCalculatorScreen(
             }
         }
 
-        // 6. Granular Selection Controls ("Select Which Things Count")
+        // 6. Granular Selection Controls ("Select Which Things Count") — collapsed by default for simplicity
         item(key = "selection_controls") {
-            SectionHeader(
-                title = "Select What Counts",
-                subtitle = "Uncheck personal, exempt, or non-deductible items for full clarity"
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                // View Mode Toggle: By Product vs By Transaction
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    SelectionViewMode.entries.forEach { vm ->
-                        val selected = selectionViewMode == vm
-                        Surface(
-                            onClick = { selectionViewMode = vm },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(
-                                width = if (selected) 1.5.dp else 1.dp,
-                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-                            )
-                        ) {
-                            Box(
-                                modifier = Modifier.padding(vertical = 10.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = vm.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+            val totalCount = summary.totalSaleCount + summary.totalExpenseCount
+            val includedCount = summary.includedSaleCount + summary.includedExpenseCount
+            val excludedCount = (totalCount - includedCount).coerceAtLeast(0)
+            val selectionSubtitle = when {
+                totalCount == 0 -> "No paid records in $periodLabel"
+                excludedCount == 0 -> "All $totalCount records included • Tap to customize"
+                else -> "$includedCount of $totalCount included ($excludedCount excluded)"
+            }
+            CollapsibleSection(
+                title = "Customize Included Records",
+                subtitle = selectionSubtitle,
+                expanded = selectionExpanded,
+                onToggle = { selectionExpanded = !selectionExpanded }
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // View Mode Toggle: By Product vs By Transaction
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SelectionViewMode.entries.forEach { vm ->
+                            val selected = selectionViewMode == vm
+                            Surface(
+                                onClick = { selectionViewMode = vm },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
                                 )
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = vm.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
                             }
                         }
                     }
-                }
 
-                // Search
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search items or transactions...") },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                    trailingIcon = if (searchQuery.isNotEmpty()) {
-                        {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(18.dp))
-                            }
-                        }
-                    } else null,
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                // Quick Filter & Bulk Selection Row
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    listOf("ALL" to "All", "SALE" to "Sales", "EXPENSE" to "Expenses").forEach { (key, label) ->
-                        FilterChip(
-                            selected = typeFilter == key,
-                            onClick = { typeFilter = key },
-                            label = { Text(label) },
-                            shape = RoundedCornerShape(10.dp)
-                        )
-                    }
-                    Surface(
-                        onClick = {
-                            excludedIds = excludedIds - periodTransactions.map { it.id }.toSet()
+                    // Search
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = {
+                            Text(
+                                "Search items or transactions...",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         },
-                        shape = RoundedCornerShape(10.dp),
-                        color = semanticColors.profitContainer.copy(alpha = 0.7f)
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        trailingIcon = if (searchQuery.isNotEmpty()) {
+                            {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        } else null,
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    // Quick Filter & Bulk Selection Row
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        listOf("ALL" to "All", "SALE" to "Sales", "EXPENSE" to "Expenses").forEach { (key, label) ->
+                            FilterChip(
+                                selected = typeFilter == key,
+                                onClick = { typeFilter = key },
+                                label = { Text(label) },
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                        }
+                        Surface(
+                            onClick = {
+                                excludedIds = excludedIds - periodTransactions.map { it.id }.toSet()
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = semanticColors.profitContainer.copy(alpha = 0.7f)
                         ) {
-                            Icon(Icons.Default.CheckBox, contentDescription = null, tint = semanticColors.profit, modifier = Modifier.size(14.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("All", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = semanticColors.profit)
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.CheckBox, contentDescription = null, tint = semanticColors.profit, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("All", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = semanticColors.profit)
+                            }
                         }
-                    }
-                    Surface(
-                        onClick = {
-                            val expenseIds = periodTransactions.filter { it.type != "SALE" }.map { it.id }.toSet()
-                            val saleIds = periodTransactions.filter { it.type == "SALE" }.map { it.id }.toSet()
-                            excludedIds = (excludedIds - saleIds) + expenseIds
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant
-                    ) {
-                        Text(
-                            text = "Sales Only",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                        )
-                    }
-                    Surface(
-                        onClick = {
-                            excludedIds = excludedIds + periodTransactions.map { it.id }.toSet()
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        color = semanticColors.expenseContainer.copy(alpha = 0.7f)
-                    ) {
-                        Text(
-                            text = "Clear All",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = semanticColors.expense,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                        )
+                        Surface(
+                            onClick = {
+                                val expenseIds = periodTransactions.filter { it.type != "SALE" }.map { it.id }.toSet()
+                                val saleIds = periodTransactions.filter { it.type == "SALE" }.map { it.id }.toSet()
+                                excludedIds = (excludedIds - saleIds) + expenseIds
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant
+                        ) {
+                            Text(
+                                text = "Sales Only",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
+                        Surface(
+                            onClick = {
+                                excludedIds = excludedIds + periodTransactions.map { it.id }.toSet()
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = semanticColors.expenseContainer.copy(alpha = 0.7f)
+                        ) {
+                            Text(
+                                text = "Clear All",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = semanticColors.expense,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // 7. Selectable List (Products or Transactions)
-        if (periodTransactions.isEmpty()) {
+        // 7. Selectable List (only rendered when "Customize Included Records" is expanded)
+        if (selectionExpanded && periodTransactions.isEmpty()) {
             item(key = "tax_empty") {
                 EmptyStateCard(
                     icon = Icons.AutoMirrored.Filled.ReceiptLong,
@@ -986,7 +1003,7 @@ fun TaxCalculatorScreen(
                     description = "Record sales and expenses first, or switch the period above to calculate your estimated income tax."
                 )
             }
-        } else if (selectionViewMode == SelectionViewMode.BY_PRODUCT) {
+        } else if (selectionExpanded && selectionViewMode == SelectionViewMode.BY_PRODUCT) {
             items(productGroups, key = { "prod_${it.key}" }) { group ->
                 val allIncluded = group.transactionIds.all { it !in excludedIds }
                 val anyIncluded = group.transactionIds.any { it !in excludedIds }
@@ -1057,15 +1074,17 @@ fun TaxCalculatorScreen(
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = CalculationUtils.formatCurrency(group.totalAmount, currency),
+                            text = CalculationUtils.formatCompactCurrency(group.totalAmount, currency),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
-                            color = if (anyIncluded) accent else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (anyIncluded) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
             }
-        } else {
+        } else if (selectionExpanded) {
             items(filteredTransactions, key = { "tx_${it.id}" }) { tx ->
                 val isIncluded = tx.id !in excludedIds
                 val isSale = tx.type == "SALE"
@@ -1132,10 +1151,12 @@ fun TaxCalculatorScreen(
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "${if (isSale) "+" else "-"}${CalculationUtils.formatCurrency(tx.amount, currency)}",
+                            text = "${if (isSale) "+" else "-"}${CalculationUtils.formatCompactCurrency(tx.amount, currency)}",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
-                            color = if (isIncluded) accent else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (isIncluded) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -1182,7 +1203,9 @@ private fun TaxLineRow(
             text = value,
             style = if (bold) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodySmall,
             fontWeight = if (bold) FontWeight.Bold else FontWeight.SemiBold,
-            color = valueColor
+            color = valueColor,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

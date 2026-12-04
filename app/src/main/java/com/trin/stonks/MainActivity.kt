@@ -31,38 +31,28 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Calculate
-import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Inventory
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Receipt
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.NavigationDrawerItem
-import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -70,7 +60,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -112,6 +101,8 @@ import com.trin.stonks.ui.transactions.MultiItemTransactionDialog
 import com.trin.stonks.ui.transactions.TransactionHistoryScreen
 import com.trin.stonks.ui.transactions.TransactionPrefill
 import com.trin.stonks.ui.workspace.WorkspaceSelectionScreen
+import com.trin.stonks.utils.AndroidKeystoreDataCipher
+import com.trin.stonks.utils.AppIconManager
 import com.trin.stonks.utils.AppPreferences
 import com.trin.stonks.utils.ConfigManager
 import com.trin.stonks.utils.FirebaseInitializer
@@ -120,10 +111,10 @@ import com.trin.stonks.utils.StonksAppSettings
 import kotlinx.coroutines.launch
 
 enum class StonksScreen(val title: String, val shortLabel: String, val icon: ImageVector) {
-    Dashboard("Dashboard", "Home", Icons.Default.Dashboard),
-    History("Transactions", "Ledger", Icons.AutoMirrored.Filled.List),
-    Inventory("Stock Tracker", "Stock", Icons.Default.Inventory),
-    Tax("Income Tax", "Tax", Icons.Default.AccountBalance),
+    Dashboard("Home", "Home", Icons.Default.Dashboard),
+    History("Ledger", "Ledger", Icons.AutoMirrored.Filled.List),
+    Inventory("Stock", "Stock", Icons.Default.Inventory),
+    Tax("Tax", "Tax", Icons.Default.AccountBalance),
     Invoice("Invoice", "Invoice", Icons.Default.Receipt),
     Calculator("Calculator", "Calc", Icons.Default.Calculate),
     Settings("Settings", "Settings", Icons.Default.Settings)
@@ -138,9 +129,14 @@ private val BOTTOM_NAV_SCREENS = listOf(
 )
 
 class MainActivity : ComponentActivity() {
+    override fun onStop() {
+        super.onStop()
+        AppIconManager.applyPendingIconIfNeeded(applicationContext)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val prefs = getSharedPreferences(AppPreferences.PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = AppPreferences.getEncryptedPrefs(this)
 
         setContent {
             var showSplash by remember { mutableStateOf(true) }
@@ -152,7 +148,8 @@ class MainActivity : ComponentActivity() {
 
             StonksTheme(
                 darkTheme = settings.isDarkTheme,
-                currencySymbol = settings.currencySymbol
+                currencySymbol = settings.currencySymbol,
+                accentTheme = settings.accentTheme
             ) {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     if (showSplash) {
@@ -201,7 +198,8 @@ class MainActivity : ComponentActivity() {
                                                 db = firestore,
                                                 imgbbKey = imgbbKey,
                                                 receiptStorageMode = receiptMode,
-                                                localReceiptDir = LocalReceiptStorage.getReceiptDir(this@MainActivity)
+                                                localReceiptDir = LocalReceiptStorage.getReceiptDir(this@MainActivity),
+                                                receiptCipher = AndroidKeystoreDataCipher.getInstance()
                                             )
                                         }
                                         val factory = AccountingViewModelFactory(repo)
@@ -311,10 +309,10 @@ fun MainNavigationShell(
     onExitToWorkspaceSelection: () -> Unit,
     onSwitchDatabase: () -> Unit
 ) {
-    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val context = androidx.compose.ui.platform.LocalContext.current
     var currentScreen by remember { mutableStateOf(StonksScreen.Dashboard) }
     var showAddDialog by remember { mutableStateOf(false) }
     var transactionPrefill by remember { mutableStateOf<TransactionPrefill?>(null) }
@@ -330,6 +328,7 @@ fun MainNavigationShell(
     val currentWorkspaceName = workspaces.find { it.id == currentWorkspaceId }?.name ?: "Default"
 
     var editTargetInvoice by remember { mutableStateOf<CloudInvoice?>(null) }
+    var openUnpaidInvoicesNonce by remember { mutableIntStateOf(0) }
 
     fun openNewTransaction(prefill: TransactionPrefill? = null) {
         transactionPrefill = prefill
@@ -342,267 +341,130 @@ fun MainNavigationShell(
         }
     }
 
-    ModalNavigationDrawer(
-        drawerState = drawerState,
-        drawerContent = {
-            ModalDrawerSheet(
-                drawerContainerColor = MaterialTheme.colorScheme.surface,
-                drawerShape = RoundedCornerShape(topEnd = 24.dp, bottomEnd = 24.dp),
-                modifier = Modifier.width(304.dp)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .navigationBarsPadding()
-                ) {
-                    // Drawer Brand Header
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 20.dp, end = 20.dp, top = 24.dp, bottom = 18.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            Column {
+                TopAppBar(
+                    title = {
+                        AnimatedContent(
+                            targetState = currentScreen.title,
+                            transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(140)) },
+                            label = "topbar_title"
+                        ) { title ->
+                            Text(
+                                text = title,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(
+                            onClick = {
+                                if (currentScreen != StonksScreen.Dashboard) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    currentScreen = StonksScreen.Dashboard
+                                }
+                            }
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    painter = painterResource(id = R.drawable.ic_show_chart),
+                                    contentDescription = "STONKS Home",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        Surface(
+                            onClick = onExitToWorkspaceSelection,
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
                             modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(13.dp))
-                                .background(MaterialTheme.colorScheme.primaryContainer),
-                            contentAlignment = Alignment.Center
+                                .padding(end = 2.dp)
+                                .widthIn(max = 120.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = if (storageMode == StorageMode.LOCAL) Icons.Default.PhoneAndroid else Icons.Default.Folder,
+                                    contentDescription = "Active Workspace",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = currentWorkspaceName,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                currentScreen = if (currentScreen == StonksScreen.Calculator) {
+                                    StonksScreen.Dashboard
+                                } else {
+                                    StonksScreen.Calculator
+                                }
+                            }
                         ) {
                             Icon(
-                                painter = painterResource(id = R.drawable.ic_show_chart),
-                                contentDescription = "STONKS",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(26.dp)
+                                Icons.Default.Calculate,
+                                contentDescription = "Calculator",
+                                tint = if (currentScreen == StonksScreen.Calculator) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
                             )
                         }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column {
-                            Text(
-                                text = "STONKS",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 1.sp,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (storageMode == StorageMode.LOCAL) Icons.Default.PhoneAndroid else Icons.Default.Cloud,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(12.dp)
-                                )
-                                Text(
-                                    text = if (storageMode == StorageMode.LOCAL) "Offline Local DB" else "Cloud Synced",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                        IconButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                currentScreen = if (currentScreen == StonksScreen.Settings) {
+                                    StonksScreen.Dashboard
+                                } else {
+                                    StonksScreen.Settings
+                                }
                             }
+                        ) {
+                            Icon(
+                                Icons.Default.Settings,
+                                contentDescription = "Settings",
+                                tint = if (currentScreen == StonksScreen.Settings) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
                         }
-                    }
-
-                    HorizontalDivider(
-                        modifier = Modifier.padding(horizontal = 20.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface
                     )
-
-                    // Scrollable Navigation Items
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        StonksScreen.entries.forEach { screen ->
-                            val isSelected = currentScreen == screen
-                            NavigationDrawerItem(
-                                label = {
-                                    Text(
-                                        text = screen.title,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
-                                    )
-                                },
-                                selected = isSelected,
-                                icon = {
-                                    Icon(
-                                        imageVector = screen.icon,
-                                        contentDescription = screen.title,
-                                        modifier = Modifier.size(21.dp)
-                                    )
-                                },
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    currentScreen = screen
-                                    scope.launch { drawerState.close() }
-                                },
-                                shape = RoundedCornerShape(14.dp),
-                                colors = NavigationDrawerItemDefaults.colors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedIconColor = MaterialTheme.colorScheme.primary,
-                                    selectedTextColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    unselectedTextColor = MaterialTheme.colorScheme.onSurface
-                                )
-                            )
-                        }
-                    }
-
-                    // Pinned Current Workspace Card
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                        border = BorderStroke(
-                            1.dp,
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
-                        )
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Folder,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "ACTIVE WORKSPACE",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Text(
-                                        text = currentWorkspaceName,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(12.dp))
-                            FilledTonalButton(
-                                onClick = {
-                                    onExitToWorkspaceSelection()
-                                    scope.launch { drawerState.close() }
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(40.dp),
-                                shape = RoundedCornerShape(11.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.SwapHoriz,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Switch Workspace",
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        }
-                    }
-                }
+                )
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                )
             }
         },
-        content = {
-            Scaffold(
-                snackbarHost = { SnackbarHost(snackbarHostState) },
-                topBar = {
-                    Column {
-                        TopAppBar(
-                            title = {
-                                AnimatedContent(
-                                    targetState = currentScreen.title,
-                                    transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(140)) },
-                                    label = "topbar_title"
-                                ) { title ->
-                                    Text(
-                                        text = title,
-                                        style = MaterialTheme.typography.titleLarge,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            },
-                            navigationIcon = {
-                                IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                    Icon(Icons.Default.Menu, contentDescription = "Open Menu")
-                                }
-                            },
-                            actions = {
-                                Surface(
-                                    onClick = onExitToWorkspaceSelection,
-                                    shape = RoundedCornerShape(50),
-                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
-                                    modifier = Modifier.padding(end = 6.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Icon(
-                                            imageVector = if (storageMode == StorageMode.LOCAL) Icons.Default.PhoneAndroid else Icons.Default.Folder,
-                                            contentDescription = "Active Workspace",
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(5.dp))
-                                        Text(
-                                            text = currentWorkspaceName,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                                IconButton(
-                                    onClick = { currentScreen = StonksScreen.Settings }
-                                ) {
-                                    Icon(
-                                        Icons.Default.Settings,
-                                        contentDescription = "Settings",
-                                        tint = if (currentScreen == StonksScreen.Settings) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        }
-                                    )
-                                }
-                            },
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = MaterialTheme.colorScheme.surface
-                            )
-                        )
-                        HorizontalDivider(
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                        )
-                    }
-                },
                 bottomBar = {
                     if (editTargetInvoice == null) {
                         Column {
@@ -659,17 +521,17 @@ fun MainNavigationShell(
                         enter = scaleIn(tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(180)),
                         exit = scaleOut(tween(160)) + fadeOut(tween(140))
                     ) {
-                        ExtendedFloatingActionButton(
+                        FloatingActionButton(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 openNewTransaction()
                             },
-                            icon = { Icon(Icons.Default.Add, contentDescription = "Add Transaction") },
-                            text = { Text("Add Transaction", fontWeight = FontWeight.SemiBold) },
                             containerColor = MaterialTheme.colorScheme.primary,
                             contentColor = MaterialTheme.colorScheme.onPrimary,
                             shape = RoundedCornerShape(16.dp)
-                        )
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = "Add Transaction")
+                        }
                     }
                 },
                 containerColor = MaterialTheme.colorScheme.background
@@ -684,7 +546,7 @@ fun MainNavigationShell(
                             invoice = editTargetInvoice!!,
                             inventoryList = inventoryList,
                             onSave = { updated ->
-                                viewModel.saveCloudInvoice(updated)
+                                viewModel.updateSavedInvoice(updated)
                                 editTargetInvoice = null
                                 scope.launch {
                                     snackbarHostState.showSnackbar("Invoice updated successfully")
@@ -715,6 +577,10 @@ fun MainNavigationShell(
                                     onNavigateToHistory = { currentScreen = StonksScreen.History },
                                     onNavigateToInventory = { currentScreen = StonksScreen.Inventory },
                                     onNavigateToInvoice = { currentScreen = StonksScreen.Invoice },
+                                    onNavigateToPendingInvoices = {
+                                        openUnpaidInvoicesNonce++
+                                        currentScreen = StonksScreen.Invoice
+                                    },
                                     onNavigateToTax = { currentScreen = StonksScreen.Tax },
                                     onAddSale = { openNewTransaction(TransactionPrefill(isSale = true)) },
                                     onAddExpense = { openNewTransaction(TransactionPrefill(isSale = false)) },
@@ -774,7 +640,8 @@ fun MainNavigationShell(
                                     defaultUpdateInventory = settings.defaultUpdateInventory,
                                     onEditInvoice = { invoice -> editTargetInvoice = invoice },
                                     prefillTransactions = prefillForInvoice,
-                                    onPrefillConsumed = { prefillForInvoice = null }
+                                    onPrefillConsumed = { prefillForInvoice = null },
+                                    openUnpaidHistoryNonce = openUnpaidInvoicesNonce
                                 )
 
                                 StonksScreen.Calculator -> CalculatorScreen(
@@ -803,6 +670,15 @@ fun MainNavigationShell(
                                     onThemeToggle = { enabled ->
                                         AppPreferences.setDarkTheme(prefs, enabled)
                                         onSettingsChange(settings.copy(isDarkTheme = enabled))
+                                    },
+                                    accentTheme = settings.accentTheme,
+                                    onAccentThemeChange = { accent ->
+                                        AppPreferences.setAccentTheme(prefs, accent)
+                                        AppIconManager.scheduleAccentIcon(accent)
+                                        onSettingsChange(settings.copy(accentTheme = accent))
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("Theme switched to ${accent.label} • Icon updates when you leave the app")
+                                        }
                                     },
                                     rememberWorkspace = settings.rememberWorkspace,
                                     onRememberWorkspaceToggle = { enabled ->
@@ -843,8 +719,6 @@ fun MainNavigationShell(
                     }
                 }
             }
-        }
-    )
 
     if (showAddDialog) {
         MultiItemTransactionDialog(
